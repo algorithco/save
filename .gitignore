@@ -1,0 +1,24 @@
+# secrets
+.env
+
+# virtualenv
+.venv/
+venv/
+
+# local binaries (ffmpeg, deno, aria2c) - installed by setup, not committed
+bin/
+libexec/
+
+# runtime data
+data/
+*.log
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# editors / os
+.vscode/
+.idea/
+.DS_Store
