@@ -1,4 +1,4 @@
-"""yt-dlp engine: metadata extraction, downloading with live progress.
+"""yt-dlp engine: metadata + download with live progress, plus playlists.
 
 yt-dlp runs as a subprocess (`python -m yt_dlp`) so it can be upgraded without
 restarting the bot and so a crash inside an extractor can never take the bot
@@ -8,16 +8,28 @@ down with it.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import logging
+import os
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from bot.config import settings
+from bot.prefs import Mode
+from engines.base import EngineError
+
+log = logging.getLogger(__name__)
 
 YTDLP = [sys.executable, "-m", "yt_dlp"]
+
+PROBE_TIMEOUT = 45
+DOWNLOAD_TIMEOUT = 1800  # 30 minutes max per job
+_META_PREFIX = "__META__:"
+_ITEM_PREFIX = "__ITEM__:"
 
 # Any URL-looking token in a message.
 URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
@@ -29,25 +41,57 @@ _PROGRESS_RE = re.compile(
     r"(?:\s+ETA\s+(?P<eta>\S+))?"
 )
 
-# Speed up multi-fragment (DASH/HLS) downloads without any risk to output.
+# Speed up downloads without false-positive throttle restarts on short clips.
 SPEED_FLAGS = [
+    "-4",                        # IPv4 fast path avoids slow IPv6 handshakes
     "-N", "16",                  # concurrent fragments (yt-dlp default is 1)
-    "--buffer-size", "1M",       # yt-dlp default buffer is a tiny 1024 bytes
+    "--buffer-size", "1M",       # yt-dlp default buffer is 1024 bytes
     "--resize-buffer",
-    "--throttled-rate", "100K",  # re-extract if the server throttles us
+    "--http-chunk-size", "10M",
+    "--retries", "5",
+    "--fragment-retries", "5",
+    "--throttled-rate", "200K",
 ]
 
-# Prefer a Telegram-playable file: mp4 / h264 / m4a avoids a remux later.
+# Prefer progressive HD MP4 first (skips separate audio download + ffmpeg merge
+# on TikTok/Instagram/X/Shorts), then fall back to separate H.264+M4A streams.
 FORMAT = (
+    "b[ext=mp4][height>=720][vcodec^=avc1]/"
+    "b[ext=mp4][height>=720]/"
     "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
     "bv*[ext=mp4]+ba[ext=m4a]/"
     "b[ext=mp4]/b"
 )
 
+FAST_FORMAT = (
+    "b[ext=mp4][height<=720][height>=480]/"
+    "bv*[height<=720][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
+    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+    "b[height<=720][ext=mp4]/"
+    f"{FORMAT}"
+)
+
+AUDIO_FORMAT = "ba[ext=m4a]/ba[ext=mp3]/ba/b"
+
+_META_TEMPLATE = (
+    "video:" + _META_PREFIX +
+    "%(title)j\t%(duration)j\t%(width)j\t%(height)j\t"
+    "%(thumbnail)j\t%(extractor_key)j\t%(webpage_url)j\t"
+    "%(artist)j\t%(track)j\t%(uploader)j"
+)
+
+_ITEM_TEMPLATE = (
+    "after_move:" + _ITEM_PREFIX +
+    "%(filepath)j\t%(title)j\t%(duration)j\t%(width)j\t%(height)j\t"
+    "%(thumbnail)j\t%(extractor_key)j\t%(webpage_url)j\t"
+    "%(artist)j\t%(track)j\t%(playlist_index)j"
+)
+
 ProgressCb = Callable[[float, str | None, str | None], Awaitable[None]]
+MetaCb = Callable[["Job"], Awaitable[None]]
 
 
-class DownloadError(Exception):
+class DownloadError(EngineError):
     """User-facing download failure."""
 
 
@@ -60,22 +104,57 @@ class Job:
     ext: str | None
     filesize: int | None
     webpage_url: str
+    width: int | None = None
+    height: int | None = None
+    extractor: str | None = None
+    artist: str | None = None
+    track: str | None = None
+    uploader: str | None = None
 
 
 def _env() -> dict[str, str]:
-    import os
-
     env = os.environ.copy()
     # Let yt-dlp find deno / aria2c from our bundled bin directory.
     if settings.bin_dir.exists():
-        env["PATH"] = f"{settings.bin_dir}:{env.get('PATH', '')}"
+        env["PATH"] = f"{settings.bin_dir}:{os.environ.get('PATH', '')}"
     return env
 
 
-def _base_cmd() -> list[str]:
-    cmd = [*YTDLP, "--no-warnings", "--no-playlist", "--socket-timeout", "15"]
+def _aria2c_available() -> bool:
+    if not settings.use_aria2c:
+        return False
+    path = Path(settings.aria2c)
+    if path.exists():
+        return True
+    from shutil import which
+
+    return which("aria2c") is not None
+
+
+def _curl_cffi_available() -> bool:
+    return importlib.util.find_spec("curl_cffi") is not None
+
+
+def _base_cmd(playlist: bool = False, *, use_aria2c: bool = True) -> list[str]:
+    cmd = [*YTDLP, "--no-warnings", "--socket-timeout", "15"]
+    if not playlist:
+        cmd += ["--no-playlist"]
     if Path(settings.ffmpeg).exists() or "/" in settings.ffmpeg:
         cmd += ["--ffmpeg-location", settings.ffmpeg]
+    if settings.ytdlp_cookies and settings.ytdlp_cookies.exists():
+        cmd += ["--cookies", str(settings.ytdlp_cookies)]
+    if settings.ytdlp_impersonate:
+        if _curl_cffi_available():
+            cmd += ["--impersonate", settings.ytdlp_impersonate]
+        else:
+            log.warning(
+                "YTDLP_IMPERSONATE is set but curl_cffi is not installed; skipping"
+            )
+    if use_aria2c and _aria2c_available():
+        cmd += [
+            "--downloader", "aria2c",
+            "--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none",
+        ]
     return cmd
 
 
@@ -92,41 +171,244 @@ def _human_error(stderr: str) -> str:
 
     lowered = msg.lower()
     if "unsupported url" in lowered or "no suitable" in lowered:
-        return "That link isn't supported yet."
+        return "Bu havola hozircha qo‘llab-quvvatlanmaydi."
     if "private" in lowered or "sign in" in lowered or "log in" in lowered:
-        return "This content is private or needs login."
+        return "Bu kontent yopiq yoki akkauntga kirishni talab qiladi."
     if "unavailable" in lowered or "removed" in lowered or "deleted" in lowered:
-        return "That content is unavailable or was removed."
+        return "Bu kontent mavjud emas yoki o‘chirilgan."
     if "404" in lowered or "unable to download webpage" in lowered:
-        return "That link doesn't seem to exist (404)."
+        return "Havola topilmadi (404)."
     if "timeout" in lowered or "timed out" in lowered:
-        return "The site took too long to respond. Try again."
+        return "Sayt javob berishga ulgurmadi. Qayta urinib ko‘ring."
     if "geo" in lowered and "restrict" in lowered:
-        return "That content is geo-restricted in this region."
+        return "Bu kontent hudud bo‘yicha cheklangan."
+    if "aria2" in lowered:
+        return "aria2c yuklab bo‘lmadi; oddiy usulda qayta urinib ko‘riladi."
 
-    # Keep the useful tail of a long message, minus the causal chain noise.
     msg = re.split(r"\(caused by", msg)[0].strip()
     return msg[:300]
 
 
-async def fetch_info(url: str) -> Job:
-    """Probe a URL and return its metadata without downloading anything."""
-    cmd = [*_base_cmd(), "-J", url]
+def format_for_mode(mode: Mode) -> str:
+    if mode == "audio":
+        return AUDIO_FORMAT
+    if mode == "fast":
+        return FAST_FORMAT
+    if mode == "circle":
+        # Circle videos are ≤60s and become 384×384; 720p progressive is plenty
+        return FAST_FORMAT
+    return FORMAT
+
+
+def _format_for_limit(max_bytes: int | None, estimated_filesize: int | None) -> str:
+    """Cap resolution before downloading when a small upload cap would force heavy re-encoding."""
+    if max_bytes and estimated_filesize and estimated_filesize > max_bytes * 4:
+        return FAST_FORMAT
+    return FORMAT
+
+
+def _parse_print_field(raw: str) -> Any:
+    raw = raw.strip()
+    if not raw or raw == "NA":
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _optional_str(parts: list[str], index: int) -> str | None:
+    if len(parts) <= index:
+        return None
+    value = _parse_print_field(parts[index])
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _job_from_parts(
+    parts: list[str],
+    fallback_url: str,
+    *,
+    filepath: str | None = None,
+) -> Job:
+    title = _parse_print_field(parts[0]) or "media"
+    dur_raw = _parse_print_field(parts[1])
+    w_raw = _parse_print_field(parts[2])
+    h_raw = _parse_print_field(parts[3])
+    thumb = _parse_print_field(parts[4])
+    extractor = _parse_print_field(parts[5])
+    webpage = _parse_print_field(parts[6]) or fallback_url
+
+    return Job(
+        url=fallback_url,
+        title=str(title),
+        duration=int(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+        thumbnail=str(thumb) if isinstance(thumb, str) and thumb else None,
+        ext=Path(filepath).suffix.lstrip(".") if filepath else None,
+        filesize=None,
+        webpage_url=str(webpage),
+        width=int(w_raw) if isinstance(w_raw, (int, float)) and w_raw > 0 else None,
+        height=int(h_raw) if isinstance(h_raw, (int, float)) and h_raw > 0 else None,
+        extractor=str(extractor) if isinstance(extractor, str) and extractor else None,
+        artist=_optional_str(parts, 7),
+        track=_optional_str(parts, 8),
+        uploader=_optional_str(parts, 9),
+    )
+
+
+def _parse_meta_line(line: str, fallback_url: str) -> Job | None:
+    if not line.startswith(_META_PREFIX):
+        return None
+    parts = line[len(_META_PREFIX):].split("\t")
+    if len(parts) < 7:
+        return None
+    return _job_from_parts(parts, fallback_url)
+
+
+def _parse_item_line(line: str, fallback_url: str) -> tuple[int, Path, Job] | None:
+    if not line.startswith(_ITEM_PREFIX):
+        return None
+    parts = line[len(_ITEM_PREFIX):].split("\t")
+    if len(parts) < 7:
+        return None
+    filepath = _parse_print_field(parts[0])
+    if not isinstance(filepath, str) or not filepath:
+        return None
+    index_raw = _parse_print_field(parts[10]) if len(parts) > 10 else None
+    index = int(index_raw) if isinstance(index_raw, (int, float)) else 0
+    job = _job_from_parts(parts[1:10], fallback_url, filepath=filepath)
+    return index, Path(filepath), job
+
+
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return
+    await proc.wait()
+
+
+async def _run_ytdlp(
+    cmd: list[str],
+    on_line: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[int, str]:
+    """Run yt-dlp, streaming stdout lines to `on_line`; always cleans up."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=_env(),
     )
-    stdout, stderr = await proc.communicate()
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    async def _read_stdout() -> None:
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="replace").strip()
+            if on_line is not None:
+                await on_line(line)
+
+    reader = asyncio.create_task(_read_stdout())
+    stderr_task = asyncio.create_task(proc.stderr.read())
+    try:
+        _, stderr = await asyncio.wait_for(
+            asyncio.gather(reader, stderr_task),
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+        await proc.wait()
+    except asyncio.TimeoutError as exc:
+        reader.cancel()
+        stderr_task.cancel()
+        await _terminate(proc)
+        raise DownloadError("Yuklash vaqti tugadi. Qisqaroq video yuborib ko‘ring.") from exc
+    except asyncio.CancelledError:
+        reader.cancel()
+        stderr_task.cancel()
+        await _terminate(proc)
+        raise
+    except Exception:
+        reader.cancel()
+        stderr_task.cancel()
+        await _terminate(proc)
+        raise
+
+    return proc.returncode or 0, stderr.decode(errors="replace")
+
+
+def _download_cmd(
+    url: str,
+    dest_dir: Path,
+    mode: Mode,
+    *,
+    playlist: bool = False,
+    use_aria2c: bool = True,
+) -> list[str]:
+    cmd = [
+        *_base_cmd(playlist=playlist, use_aria2c=use_aria2c),
+        *SPEED_FLAGS,
+        "-f", format_for_mode(mode),
+        "--no-simulate",
+        "--no-quiet",
+        "--newline",
+        "--no-mtime",
+    ]
+    if mode == "audio":
+        cmd += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
+    else:
+        cmd += ["--merge-output-format", "mp4"]
+    if playlist:
+        cmd += [
+            "--yes-playlist",
+            "--playlist-end", str(max(1, settings.playlist_limit)),
+            "--ignore-errors",
+            "--print", _ITEM_TEMPLATE,
+        ]
+    else:
+        cmd += ["--print", _META_TEMPLATE]
+    cmd += ["-o", str(dest_dir / "%(id)s.%(ext)s"), url]
+    return cmd
+
+
+def _collect_files(dest_dir: Path) -> list[Path]:
+    candidates = [
+        p for p in dest_dir.rglob("*")
+        if p.is_file()
+        and not p.name.endswith((".part", ".ytdl", ".json", ".tmp", ".aria2"))
+        and ".part-Frag" not in p.name
+    ]
+    return sorted(candidates, key=lambda p: (p.stat().st_mtime, str(p)))
+
+
+async def fetch_info(url: str) -> Job:
+    """Probe a URL and return its metadata without downloading anything."""
+    cmd = [*_base_cmd(), "-4", "-J", url]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_env(),
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT)
+    except asyncio.TimeoutError as exc:
+        await _terminate(proc)
+        raise DownloadError("Havolani tekshirish cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
+    except asyncio.CancelledError:
+        await _terminate(proc)
+        raise
+
     if proc.returncode != 0:
         raise DownloadError(_human_error(stderr.decode(errors="replace")))
 
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise DownloadError("Could not read video information.") from exc
+        raise DownloadError("Video ma’lumotlarini o‘qib bo‘lmadi.") from exc
 
+    width = data.get("width")
+    height = data.get("height")
     return Job(
         url=url,
         title=data.get("title") or "media",
@@ -135,64 +417,125 @@ async def fetch_info(url: str) -> Job:
         ext=data.get("ext"),
         filesize=data.get("filesize") or data.get("filesize_approx"),
         webpage_url=data.get("webpage_url") or url,
+        width=int(width) if isinstance(width, (int, float)) and width > 0 else None,
+        height=int(height) if isinstance(height, (int, float)) and height > 0 else None,
+        extractor=data.get("extractor_key"),
+        artist=data.get("artist"),
+        track=data.get("track"),
+        uploader=data.get("uploader"),
     )
 
 
-async def download(url: str, dest_dir: Path, on_progress: ProgressCb | None = None) -> Path:
-    """Download `url` into `dest_dir` and return the resulting file path."""
+async def _download_once(
+    url: str,
+    dest_dir: Path,
+    mode: Mode,
+    on_meta: MetaCb | None,
+    on_progress: ProgressCb | None,
+    *,
+    playlist: bool,
+    use_aria2c: bool = True,
+) -> tuple[list[tuple[Path, Job]], str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    out_tmpl = str(dest_dir / "%(id)s.%(ext)s")
+    cmd = _download_cmd(url, dest_dir, mode, playlist=playlist, use_aria2c=use_aria2c)
+    metas: list[Job] = []
+    items: list[tuple[int, Path, Job]] = []
 
-    cmd = [
-        *_base_cmd(),
-        *SPEED_FLAGS,
-        "-f", FORMAT,
-        "--merge-output-format", "mp4",
-        "--newline",
-        "--no-mtime",
-        "-o", out_tmpl,
-        url,
-    ]
+    async def _on_line(line: str) -> None:
+        if playlist:
+            parsed_item = _parse_item_line(line, url)
+            if parsed_item is not None:
+                items.append(parsed_item)
+                return
+        else:
+            if not metas:
+                parsed = _parse_meta_line(line, url)
+                if parsed is not None:
+                    metas.append(parsed)
+                    if on_meta is not None:
+                        await on_meta(parsed)
+                    return
+        if on_progress is None:
+            return
+        match = _PROGRESS_RE.search(line)
+        if match:
+            await on_progress(float(match.group("pct")), match.group("speed"), match.group("eta"))
 
-    before = set(dest_dir.iterdir())
+    returncode, stderr = await _run_ytdlp(cmd, _on_line)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_env(),
-    )
-
-    async def _read_stdout() -> None:
-        assert proc.stdout is not None
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            if on_progress is None:
-                continue
-            m = _PROGRESS_RE.search(line.decode(errors="replace"))
-            if m:
-                pct = float(m.group("pct"))
-                await on_progress(pct, m.group("speed"), m.group("eta"))
-
-    reader = asyncio.create_task(_read_stdout())
-    _, stderr = await asyncio.gather(reader, proc.stderr.read())
-    await proc.wait()
-
-    if proc.returncode != 0:
-        raise DownloadError(_human_error(stderr.decode(errors="replace")))
-
-    new_files = [p for p in set(dest_dir.iterdir()) - before if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
-    if not new_files:
-        # Fall back: newest non-partial file in the directory.
-        candidates = [
-            p for p in dest_dir.iterdir()
-            if p.is_file() and not p.name.endswith((".part", ".ytdl", ".json"))
+    if playlist:
+        existing = [
+            (index, path, job)
+            for index, path, job in items
+            if path.exists() and path.stat().st_size > 0
         ]
-        if not candidates:
-            raise DownloadError("Download finished but no file was produced.")
-        new_files = candidates
+        if not existing:
+            raise DownloadError(_human_error(stderr))
+        existing.sort(key=lambda entry: (entry[0] or 10**9, str(entry[1])))
+        return [(path, job) for _, path, job in existing], stderr
 
-    # Prefer the largest result (the actual media, not a thumbnail).
-    return max(new_files, key=lambda p: p.stat().st_size)
+    if returncode != 0:
+        raise DownloadError(_human_error(stderr))
+
+    files = _collect_files(dest_dir)
+    if not files:
+        raise DownloadError("Yuklash tugadi, lekin fayl topilmadi.")
+
+    path = max(files, key=lambda p: p.stat().st_size)
+    job = metas[0] if metas else Job(
+        url=url,
+        title=path.stem,
+        duration=None,
+        thumbnail=None,
+        ext=path.suffix.lstrip("."),
+        filesize=path.stat().st_size,
+        webpage_url=url,
+    )
+    job.ext = path.suffix.lstrip(".")
+    job.filesize = path.stat().st_size
+    return [(path, job)], stderr
+
+
+async def download(
+    url: str,
+    dest_dir: Path,
+    mode: Mode = "auto",
+    on_meta: MetaCb | None = None,
+    on_progress: ProgressCb | None = None,
+) -> tuple[Path, Job]:
+    """Extract metadata and download `url` in a single yt-dlp pass."""
+    try:
+        items, _ = await _download_once(
+            url, dest_dir, mode, on_meta, on_progress, playlist=False,
+        )
+    except DownloadError as exc:
+        if settings.use_aria2c and "aria2" in str(exc).lower():
+            log.warning("aria2c download failed; retrying without it")
+            items, _ = await _download_once(
+                url, dest_dir, mode, on_meta, on_progress, playlist=False, use_aria2c=False,
+            )
+        else:
+            raise
+    return items[0]
+
+
+async def download_playlist(
+    url: str,
+    dest_dir: Path,
+    mode: Mode = "auto",
+    on_progress: ProgressCb | None = None,
+) -> list[tuple[Path, Job]]:
+    """Download up to `PLAYLIST_LIMIT` items from a playlist URL."""
+    try:
+        items, _ = await _download_once(
+            url, dest_dir, mode, None, on_progress, playlist=True,
+        )
+    except DownloadError as exc:
+        if settings.use_aria2c and "aria2" in str(exc).lower():
+            log.warning("aria2c playlist download failed; retrying without it")
+            items, _ = await _download_once(
+                url, dest_dir, mode, None, on_progress, playlist=True, use_aria2c=False,
+            )
+        else:
+            raise
+    return items

@@ -1,4 +1,4 @@
-"""Core flow: link -> probe -> download (with live progress) -> send."""
+"""Core flow: link -> engine router -> download -> postprocess -> send."""
 
 from __future__ import annotations
 
@@ -11,31 +11,64 @@ from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import Message
+from aiogram.filters import Command
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot.config import settings
-from engines import postprocess, ytdlp
-from uploader import caption_for, fetch_thumbnail, send_media
+from bot.keyboards.inline import cancel_keyboard, music_button_keyboard
+from bot.prefs import Mode, get_mode
+from core import cache, limits
+from engines import cobalt, gdl, postprocess, ytdlp
+from engines import router as engine_router
+from engines.base import EngineError, MediaItem
+from uploader import (
+    AUDIO_EXTS,
+    IMAGE_EXTS,
+    TELEGRAM_VIDEO_EXTS,
+    VIDEO_EXTS,
+    caption_for,
+    extract_file_id,
+    fetch_thumbnail,
+    send_cached_media,
+    send_gallery,
+    send_media,
+)
 
 log = logging.getLogger(__name__)
 router = Router()
 
 _semaphore: asyncio.Semaphore | None = None
-_active: set[int] = set()
+_active_tasks: dict[int, asyncio.Task[None]] = {}
+_bot_username: str = ""
 
 EDIT_INTERVAL = 1.5  # seconds between progress edits (1 msg/sec chat limit)
 
 
-def setup(concurrency: int) -> None:
-    global _semaphore
+def setup(concurrency: int, bot_username: str = "") -> None:
+    global _semaphore, _bot_username
     _semaphore = asyncio.Semaphore(concurrency)
+    _bot_username = bot_username
 
 
-def _sem() -> asyncio.Semaphore:
+def get_semaphore() -> asyncio.Semaphore:
     global _semaphore
     if _semaphore is None:
         _semaphore = asyncio.Semaphore(settings.global_concurrency)
     return _semaphore
+
+
+def _sem() -> asyncio.Semaphore:
+    return get_semaphore()
+
+
+def active_count() -> int:
+    return sum(1 for task in _active_tasks.values() if not task.done())
+
+
+def cancel_all() -> None:
+    for task in list(_active_tasks.values()):
+        if not task.done():
+            task.cancel()
 
 
 def _fmt_duration(seconds: float | None) -> str:
@@ -47,25 +80,137 @@ def _fmt_duration(seconds: float | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def _bar(pct: float, width: int = 12) -> str:
+def _bar(pct: float, width: int = 10) -> str:
     filled = max(0, min(width, round(pct / 100 * width)))
-    return "█" * filled + "░" * (width - filled)
+    return "▰" * filled + "▱" * (width - filled)
 
 
-async def _edit(message: Message, text: str) -> None:
+async def edit_status(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
     """Edit a status message, swallowing 'not modified' and rate-limit errors."""
     for attempt in range(3):
         try:
-            await message.edit_text(text)
+            await message.edit_text(text, reply_markup=reply_markup)
             return
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after + 0.5)
         except TelegramBadRequest:
-            return  # e.g. "message is not modified"
+            return
         except Exception:  # noqa: BLE001
             log.debug("status edit failed", exc_info=True)
             return
     _ = attempt
+
+
+_edit = edit_status
+
+
+def _oversize_hint() -> str:
+    if settings.is_local_api:
+        return f"❌ Fayl hajmi {settings.max_upload_mb} MB limitdan oshib ketdi."
+    return (
+        f"❌ Siqilgandan keyin ham fayl {settings.max_upload_mb} MB limitdan katta.\n\n"
+        "<i>Katta fayllar (2000 MB) uchun Local Bot API Serverni yoqing.</i>"
+    )
+
+
+def _item_from_job(path: Path, job: ytdlp.Job) -> MediaItem:
+    return MediaItem(
+        path=path,
+        title=job.title,
+        duration=job.duration,
+        width=job.width,
+        height=job.height,
+        thumbnail=job.thumbnail,
+        webpage_url=job.webpage_url,
+        extractor=job.extractor,
+        artist=job.artist,
+        track=job.track,
+    )
+
+
+def _remember_cache(source_url: str, mode: Mode, message: Message) -> None:
+    extracted = extract_file_id(message)
+    if extracted is None:
+        return
+    kind, file_id = extracted
+    cache.put(source_url, mode, kind, file_id)
+
+
+@router.callback_query(F.data.startswith("dl:cancel:"))
+async def cb_cancel(call: CallbackQuery) -> None:
+    raw_id = (call.data or "").rsplit(":", 1)[-1]
+    target_uid = int(raw_id) if raw_id.isdigit() else 0
+    if call.from_user.id != target_uid:
+        await call.answer("Bu yuklashni faqat egasi bekor qila oladi.", show_alert=True)
+        return
+    task = _active_tasks.get(target_uid)
+    if task and not task.done():
+        task.cancel()
+        await call.answer("Bekor qilinmoqda…")
+    else:
+        await call.answer("Yuklash allaqachon tugagan.")
+
+
+def _check_disk() -> str | None:
+    try:
+        limits.ensure_disk_space()
+    except RuntimeError as exc:
+        return str(exc)
+    return None
+
+
+@router.message(Command("playlist"))
+async def cmd_playlist(message: Message, bot: Bot) -> None:
+    """Download the first `PLAYLIST_LIMIT` items from a playlist URL."""
+    text = (message.text or "").strip()
+    match = ytdlp.URL_RE.search(text)
+    if not match:
+        await message.answer(
+            "📥 <b>Playlist yuklash</b>\n\n"
+            "Foydalanish: <code>/playlist https://youtube.com/playlist?list=…</code>\n"
+            f"Bir marta {settings.playlist_limit} tagacha element yuklanadi."
+        )
+        return
+
+    url = match.group(0)
+    user_id = message.from_user.id if message.from_user else 0
+    mode = get_mode(user_id)
+
+    existing = _active_tasks.get(user_id)
+    if existing and not existing.done():
+        await message.answer("⏳ Sizda hozir yuklash jarayoni ketmoqda — tugashini kuting yoki bekor qiling.")
+        return
+
+    disk_error = _check_disk()
+    if disk_error:
+        await message.answer(f"❌ {html.escape(disk_error)}")
+        return
+    kb = cancel_keyboard(user_id)
+    status = await message.answer("📥 <b>Playlist tayyorlanmoqda…</b>", reply_markup=kb)
+    job_dir = settings.data_dir / f"{user_id}_{int(time.time())}"
+
+    current = asyncio.current_task()
+    if current is not None:
+        _active_tasks[user_id] = current
+
+    try:
+        async with _sem():
+            await _run_playlist(bot, status, url, job_dir, mode, kb)
+    except asyncio.CancelledError:
+        await _edit(status, "🚫 <b>Playlist bekor qilindi.</b>", reply_markup=None)
+    except EngineError as exc:
+        await _edit(status, f"❌ {html.escape(str(exc))}", reply_markup=None)
+    except Exception:  # noqa: BLE001
+        log.exception("playlist download failed for %s", url)
+        await _edit(status, "❌ Xatolik yuz berdi. Qayta urinib ko‘ring.", reply_markup=None)
+    finally:
+        if _active_tasks.get(user_id) is current:
+            _active_tasks.pop(user_id, None)
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 @router.message(F.text)
@@ -74,50 +219,163 @@ async def on_text(message: Message, bot: Bot) -> None:
     match = ytdlp.URL_RE.search(text)
     if not match:
         await message.answer(
-            "Send me a link and I'll fetch it.\n\n"
-            "Example:\n<code>https://youtu.be/dQw4w9WgXcQ</code>"
+            "📎 Menga video yoki audio havolasini yuboring.\n\n"
+            "<i>Masalan:</i> <code>https://youtu.be/dQw4w9WgXcQ</code>"
         )
         return
 
     url = match.group(0)
     user_id = message.from_user.id if message.from_user else 0
+    mode = get_mode(user_id)
 
-    if user_id in _active:
-        await message.answer("⏳ You already have a download running — one at a time.")
+    # Instant delivery if this URL (+ mode) was already downloaded before.
+    cached = cache.get(url, mode)
+    if cached is not None:
+        bot_name = _bot_username or ((await bot.me()).username or "")
+        kb_cached = music_button_keyboard() if cached.kind == "video" else None
+        try:
+            await send_cached_media(
+                bot,
+                chat_id=message.chat.id,
+                kind=cached.kind,
+                file_id=cached.file_id,
+                caption=caption_for(bot_name),
+                reply_markup=kb_cached,
+            )
+            return
+        except TelegramBadRequest:
+            log.info("stale cached file_id for %s (%s), re-downloading", url, mode)
+            cache.delete(url, mode)
+
+    existing = _active_tasks.get(user_id)
+    if existing and not existing.done():
+        await message.answer("⏳ Sizda hozir yuklash jarayoni ketmoqda — tugashini kuting yoki bekor qiling.")
         return
 
-    _active.add(user_id)
-    status = await message.answer("🔎 <b>Checking link…</b>")
+    disk_error = _check_disk()
+    if disk_error:
+        await message.answer(f"❌ {html.escape(disk_error)}")
+        return
+
+    engines = engine_router.choose(url)
+    # Audio/circle only make sense for a single video/audio item.
+    if mode in {"audio", "circle"}:
+        engines = [engine_router.Engine.YTDLP]
+
+    kb = cancel_keyboard(user_id)
+    status = await message.answer("⏳ <b>Havola tayyorlanmoqda…</b>", reply_markup=kb)
     job_dir = settings.data_dir / f"{user_id}_{int(time.time())}"
+
+    current = asyncio.current_task()
+    if current is not None:
+        _active_tasks[user_id] = current
 
     try:
         async with _sem():
-            await _run(bot, status, url, job_dir)
-    except ytdlp.DownloadError as exc:
-        await _edit(status, f"❌ {html.escape(str(exc))}")
+            await _run(bot, status, url, job_dir, mode, kb, engines)
+    except asyncio.CancelledError:
+        await _edit(status, "🚫 <b>Yuklash bekor qilindi.</b>", reply_markup=None)
+    except EngineError as exc:
+        await _edit(status, f"❌ {html.escape(str(exc))}", reply_markup=None)
     except Exception:  # noqa: BLE001
         log.exception("download failed for %s", url)
-        await _edit(status, "❌ Something went wrong. Please try again.")
+        await _edit(status, "❌ Xatolik yuz berdi. Qayta urinib ko‘ring.", reply_markup=None)
     finally:
-        _active.discard(user_id)
+        if _active_tasks.get(user_id) is current:
+            _active_tasks.pop(user_id, None)
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
-async def _run(bot: Bot, status: Message, url: str, job_dir: Path) -> None:
-    # 1. probe ------------------------------------------------------------
-    info = await ytdlp.fetch_info(url)
-    title = info.title
-    safe_title = html.escape(title[:200])
-    duration = int(info.duration) if info.duration else None
+async def _run(
+    bot: Bot,
+    status: Message,
+    url: str,
+    job_dir: Path,
+    mode: Mode,
+    kb: InlineKeyboardMarkup,
+    engines: list[engine_router.Engine],
+) -> None:
+    last_error: EngineError | None = None
+    for index, engine in enumerate(engines):
+        try:
+            if engine is engine_router.Engine.COBALT:
+                await _edit(status, "⚡ <b>Cobalt orqali yuklanmoqda…</b>", reply_markup=kb)
+                items = await cobalt.download(url, job_dir, limit=settings.gallery_limit)
+            elif engine is engine_router.Engine.GALLERY:
+                await _edit(status, "🖼 <b>Galereya yuklanmoqda…</b>", reply_markup=kb)
+                items = await gdl.download(url, job_dir, limit=settings.gallery_limit)
+            else:
+                items = await _download_with_ytdlp(status, url, job_dir, mode, kb)
+            await _deliver_items(bot, status, url, items, mode, kb)
+            return
+        except EngineError as exc:
+            last_error = exc
+            if index + 1 < len(engines):
+                log.info("%s failed for %s: %s; trying next engine", engine.value, url, exc)
+                await _edit(
+                    status,
+                    f"⚠️ {html.escape(str(exc))}\n<i>Boshqa usulda urinib ko‘riladi…</i>",
+                    reply_markup=kb,
+                )
+                continue
+            raise
 
-    await _edit(
-        status,
-        f"⬇️ <b>{safe_title}</b>\n"
-        f"⏱ {_fmt_duration(info.duration)}\n\n"
-        f"<i>Starting download…</i>",
+    if last_error is not None:
+        raise last_error
+
+
+async def _download_with_ytdlp(
+    status: Message,
+    url: str,
+    job_dir: Path,
+    mode: Mode,
+    kb: InlineKeyboardMarkup,
+) -> list[MediaItem]:
+    meta: ytdlp.Job | None = None
+    last_edit = 0.0
+
+    def _header(job: ytdlp.Job | None) -> str:
+        source = html.escape(job.extractor) if job and job.extractor else "Media"
+        dur = _fmt_duration(job.duration) if job else "—"
+        return f"⬇️ <b>{source}</b>  ·  ⏱ {dur}\n"
+
+    async def on_meta(job: ytdlp.Job) -> None:
+        nonlocal meta, last_edit
+        meta = job
+        last_edit = time.monotonic()
+        await _edit(status, f"{_header(job)}\n<i>Yuklanmoqda…</i>", reply_markup=kb)
+
+    async def on_progress(pct: float, speed: str | None, eta: str | None) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if now - last_edit < EDIT_INTERVAL:
+            return
+        last_edit = now
+        line = f"{_bar(pct)} <b>{pct:5.1f}%</b>"
+        if speed and speed != "Unknown":
+            line += f"  ·  {speed}"
+        if eta and eta != "Unknown":
+            line += f"  ·  {eta}"
+        await _edit(status, f"{_header(meta)}\n{line}", reply_markup=kb)
+
+    path, job = await ytdlp.download(
+        url,
+        job_dir,
+        mode=mode,
+        on_meta=on_meta,
+        on_progress=on_progress,
     )
+    return [_item_from_job(path, job)]
 
-    # 2. download ---------------------------------------------------------
+
+async def _run_playlist(
+    bot: Bot,
+    status: Message,
+    url: str,
+    job_dir: Path,
+    mode: Mode,
+    kb: InlineKeyboardMarkup,
+) -> None:
     last_edit = 0.0
 
     async def on_progress(pct: float, speed: str | None, eta: str | None) -> None:
@@ -127,65 +385,241 @@ async def _run(bot: Bot, status: Message, url: str, job_dir: Path) -> None:
             return
         last_edit = now
         line = f"{_bar(pct)} <b>{pct:5.1f}%</b>"
-        if speed:
+        if speed and speed != "Unknown":
             line += f"  ·  {speed}"
-        if eta:
-            line += f"  ·  ETA {eta}"
+        if eta and eta != "Unknown":
+            line += f"  ·  {eta}"
         await _edit(
             status,
-            f"⬇️ <b>{safe_title}</b>\n"
-            f"⏱ {_fmt_duration(info.duration)}\n\n"
-            f"{line}",
+            f"📥 <b>Playlist yuklanmoqda…</b> (1–{settings.playlist_limit})\n{line}",
+            reply_markup=kb,
         )
 
-    path = await ytdlp.download(url, job_dir, on_progress=on_progress)
-
-    # 3. fit under Telegram's upload cap ----------------------------------
-    size = path.stat().st_size
-    if size > settings.max_upload_bytes:
+    entries = await ytdlp.download_playlist(url, job_dir, mode=mode, on_progress=on_progress)
+    total = len(entries)
+    sent = 0
+    for index, (path, job) in enumerate(entries, start=1):
         await _edit(
             status,
-            f"⬇️ <b>{safe_title}</b>\n"
-            f"📦 {size / 1048576:.1f} MB exceeds Telegram's "
-            f"{settings.max_upload_mb} MB limit — compressing…",
+            f"📤 <b>{index}/{total}</b> · {html.escape(job.title[:80])}",
+            reply_markup=kb,
         )
         try:
-            path = await postprocess.compress_to_limit(
-                path,
-                target_bytes=int(settings.max_upload_bytes * 0.92),
-                duration=info.duration,
+            await _deliver_items(
+                bot,
+                status,
+                job.webpage_url or url,
+                [_item_from_job(path, job)],
+                mode,
+                kb,
+                delete_status=False,
             )
-        except RuntimeError as exc:
-            await _edit(status, f"❌ {html.escape(str(exc))}")
-            return
-        if path.stat().st_size > settings.max_upload_bytes:
+            sent += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - continue with the rest of the playlist
+            log.warning("playlist item %d/%d failed: %s", index, total, exc)
             await _edit(
                 status,
-                "❌ Even after compressing, the file is too large for "
-                "Telegram's Bot API.\n\n"
-                "<i>Big-file support (2 GB) arrives with the Local Bot API "
-                "server — see PLAN.md, Phase 4.</i>",
+                f"⚠️ <b>{index}/{total}</b> xato: {html.escape(str(exc))}",
+                reply_markup=kb,
             )
-            return
 
-    # 4. deliver ----------------------------------------------------------
-    await _edit(status, f"⬆️ <b>{safe_title}</b>\n\n<i>Uploading…</i>")
+    if sent == 0:
+        raise EngineError("Playlistdan hech qanday fayl yuborilmadi.")
 
-    thumbnail = await fetch_thumbnail(info.thumbnail)
-    caption = caption_for(title, info.webpage_url)
+    await _edit(status, f"✅ <b>Playlist tugadi:</b> {sent}/{total} yuborildi.", reply_markup=None)
+    try:
+        await status.delete()
+    except Exception:  # noqa: BLE001
+        pass
 
-    await send_media(
-        bot,
+
+async def _deliver_items(
+    bot: Bot,
+    status: Message,
+    source_url: str,
+    items: list[MediaItem],
+    mode: Mode,
+    kb: InlineKeyboardMarkup,
+    *,
+    delete_status: bool = True,
+) -> None:
+    if not items:
+        raise EngineError("Yuklash tugadi, lekin fayl topilmadi.")
+
+    if mode == "circle" and len(items) == 1 and items[0].path.suffix.lower() in VIDEO_EXTS:
+        await _deliver_circle(bot, status, source_url, items[0])
+        if delete_status:
+            try:
+                await status.delete()
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
+    prepared: list[MediaItem] = []
+    skipped = 0
+    for item in items:
+        path = item.path
+        ext = path.suffix.lower()
+        remuxed = False
+        if ext in VIDEO_EXTS - TELEGRAM_VIDEO_EXTS:
+            new_path = await postprocess.remux_to_mp4(path)
+            if new_path != path:
+                remuxed = True
+                path = new_path
+                ext = path.suffix.lower()
+            item.path = path
+
+        size = path.stat().st_size
+        if size > settings.max_upload_bytes:
+            if ext in IMAGE_EXTS:
+                skipped += 1
+                log.info("skipping oversized image %s (%.1f MB)", path.name, size / 1048576)
+                continue
+
+            await _edit(
+                status,
+                f"🗜 <b>Siqilmoqda…</b> ({size / 1048576:.1f} MB → {settings.max_upload_mb} MB)",
+                reply_markup=kb,
+            )
+            target_bytes = int(settings.max_upload_bytes * 0.92)
+            try:
+                if ext in AUDIO_EXTS:
+                    path = await postprocess.compress_audio_to_limit(
+                        path,
+                        target_bytes=target_bytes,
+                        duration=item.duration,
+                    )
+                else:
+                    path = await postprocess.compress_to_limit(
+                        path,
+                        target_bytes=target_bytes,
+                        duration=item.duration,
+                    )
+            except RuntimeError as exc:
+                raise EngineError(str(exc)) from exc
+            item.path = path
+            if path.stat().st_size > settings.max_upload_bytes:
+                skipped += 1
+                continue
+
+        if remuxed or (item.width is None or item.height is None):
+            if ext in TELEGRAM_VIDEO_EXTS:
+                dims = await postprocess.probe_dimensions(path)
+                if dims:
+                    item.width, item.height = dims
+        prepared.append(item)
+
+    if not prepared:
+        raise EngineError(_oversize_hint())
+
+    thumbnail: BufferedInputFile | None = None
+    if len(prepared) == 1 and prepared[0].thumbnail:
+        try:
+            thumbnail = await asyncio.wait_for(fetch_thumbnail(prepared[0].thumbnail), timeout=2.0)
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            thumbnail = None
+
+    await _edit(status, "⬆️ <b>Telegramga yuborilmoqda…</b>", reply_markup=None)
+    bot_name = _bot_username
+    if not bot_name:
+        bot_name = (await bot.me()).username or ""
+
+    if len(prepared) == 1:
+        item = prepared[0]
+        ext = item.path.suffix.lower()
+        video_kb = music_button_keyboard() if ext in TELEGRAM_VIDEO_EXTS else None
+        try:
+            sent = await send_media(
+                bot,
+                chat_id=status.chat.id,
+                path=item.path,
+                caption=caption_for(bot_name),
+                thumbnail=thumbnail,
+                duration=item.duration,
+                width=item.width,
+                height=item.height,
+                title=item.track or item.title,
+                performer=item.artist,
+                reply_markup=video_kb,
+            )
+        except TelegramBadRequest:
+            # Some thumbnails are rejected by Telegram even after size checks.
+            sent = await send_media(
+                bot,
+                chat_id=status.chat.id,
+                path=item.path,
+                caption=caption_for(bot_name),
+                duration=item.duration,
+                width=item.width,
+                height=item.height,
+                title=item.track or item.title,
+                performer=item.artist,
+                reply_markup=video_kb,
+            )
+        _remember_cache(source_url, mode, sent)
+        if item.webpage_url and item.webpage_url != source_url:
+            _remember_cache(item.webpage_url, mode, sent)
+    else:
+        sent_messages = await send_gallery(
+            bot,
+            chat_id=status.chat.id,
+            paths=[item.path for item in prepared],
+            caption=caption_for(bot_name),
+        )
+        if sent_messages:
+            # Cache the first item so a repeated link is instant; albums are
+            # still re-downloaded in full when they contain multiple files.
+            _remember_cache(source_url, mode, sent_messages[0])
+
+    if skipped:
+        await bot.send_message(
+            status.chat.id,
+            f"⚠️ {skipped} ta fayl hajm limitidan katta bo‘lgani uchun o‘tkazib yuborildi.",
+        )
+
+    if delete_status:
+        try:
+            await status.delete()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _deliver_circle(
+    bot: Bot,
+    status: Message,
+    source_url: str,
+    item: MediaItem,
+) -> None:
+    from aiogram.types import FSInputFile as _FSInputFile  # noqa: PLC0415
+    from bot.prefs import CIRCLE_MAX_SECONDS, CIRCLE_SIZE  # noqa: PLC0415
+
+    await _edit(status, "⭕ <b>Aylana videoga o'girilmoqda…</b>", reply_markup=None)
+    circle_path = await postprocess.convert_to_circle(
+        item.path,
+        duration=item.duration,
+        max_sec=CIRCLE_MAX_SECONDS,
+        size=CIRCLE_SIZE,
+    )
+    if circle_path is None:
+        raise EngineError("Aylana videoga o'girish muvaffaqiyatsiz bo'ldi.")
+
+    await _edit(status, "⬆️ <b>Aylana video yuborilmoqda…</b>", reply_markup=None)
+    duration_int = int(item.duration) if item.duration else None
+    sent_note = await bot.send_video_note(
         chat_id=status.chat.id,
-        path=path,
-        caption=caption,
-        thumbnail=thumbnail,
-        duration=duration,
+        video_note=_FSInputFile(circle_path),
+        duration=duration_int,
+        length=CIRCLE_SIZE,
+        request_timeout=settings.upload_timeout,
     )
+    if sent_note.video_note:
+        cache.put(source_url, "circle", "video_note", sent_note.video_note.file_id)
+        if item.webpage_url and item.webpage_url != source_url:
+            cache.put(item.webpage_url, "circle", "video_note", sent_note.video_note.file_id)
 
-    sent_mb = path.stat().st_size / 1048576
-    await _edit(
-        status,
-        f"✅ <b>Sent</b> — <b>{safe_title}</b>\n"
-        f"📦 {sent_mb:.1f} MB · ⏱ {_fmt_duration(info.duration)}",
-    )
+    bot_name = _bot_username
+    if not bot_name:
+        bot_name = (await bot.me()).username or ""
+    await bot.send_message(chat_id=status.chat.id, text=f"<code>@{bot_name}</code>")

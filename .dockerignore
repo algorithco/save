@@ -1,0 +1,15 @@
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.py[cod]
+*.log
+bin
+libexec
+data
+.env
+tests
+.vscode
+.idea
+.DS_Store

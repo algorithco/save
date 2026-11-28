@@ -6,13 +6,21 @@ import asyncio
 import logging
 import os
 import sys
+from contextlib import suppress
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import SimpleFilesPathWrapper, TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
 
 from bot.config import settings
-from bot.handlers import download, start
+from bot.handlers import admin, download, recognize, start
+from bot.middlewares.auth import AuthMiddleware
+from bot.middlewares.throttle import ThrottleMiddleware
+from core import maintenance
 
 log = logging.getLogger("savebot")
 
@@ -22,11 +30,34 @@ def _prepare_environment() -> None:
     if settings.bin_dir.exists():
         os.environ["PATH"] = f"{settings.bin_dir}:{os.environ.get('PATH', '')}"
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.bot_api_data_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _create_bot() -> Bot:
+    if settings.bot_api_url:
+        wrapper = SimpleFilesPathWrapper(
+            server_path=Path("/var/lib/telegram-bot-api"),
+            local_path=settings.bot_api_data_dir,
+        )
+        api = TelegramAPIServer.from_base(
+            settings.bot_api_url,
+            is_local=settings.bot_api_local,
+            wrap_local_file=wrapper,
+        )
+        session = AiohttpSession(api=api, timeout=float(settings.upload_timeout))
+    else:
+        session = AiohttpSession(timeout=float(settings.upload_timeout))
+
+    return Bot(
+        token=settings.bot_token,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
 
 
 async def main() -> None:
     logging.basicConfig(
-        level=logging.INFO,
+        level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         stream=sys.stdout,
     )
@@ -43,26 +74,60 @@ async def main() -> None:
 
     _prepare_environment()
 
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    bot = _create_bot()
+    maintenance_task: asyncio.Task[None] | None = None
+    stop_event = asyncio.Event()
     try:
         dp = Dispatcher()
+        dp.message.middleware(AuthMiddleware())
+        dp.callback_query.middleware(AuthMiddleware())
+        dp.message.middleware(ThrottleMiddleware(settings.user_rate_limit))
+        dp.callback_query.middleware(ThrottleMiddleware(settings.user_rate_limit))
+
         dp.include_router(start.router)
+        dp.include_router(admin.router)
+        dp.include_router(recognize.router)
         dp.include_router(download.router)
 
-        download.setup(settings.global_concurrency)
-
         me = await bot.get_me()
+        bot_username = me.username or ""
+        recognize.setup(settings.global_concurrency, bot_username=bot_username)
+        download.setup(settings.global_concurrency, bot_username=bot_username)
+
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="Bosh menyu"),
+                BotCommand(command="settings", description="Sifat va format rejimi"),
+                BotCommand(command="playlist", description="Playlistdan bir nechta media"),
+                BotCommand(command="help", description="Qo‘llanma"),
+            ]
+        )
+
+        maintenance_task = asyncio.create_task(maintenance.run_periodically(stop_event))
+
+        api_mode = (
+            f"local ({settings.bot_api_url}, local_files={settings.bot_api_local})"
+            if settings.is_local_api
+            else "cloud (api.telegram.org)"
+        )
         log.info("SaveBot online as @%s (id=%s)", me.username, me.id)
         log.info(
-            "limits: %s MB upload · %s concurrent downloads · data dir %s",
-            settings.max_upload_mb, settings.global_concurrency, settings.data_dir,
+            "api: %s · limits: %s MB upload · %s concurrent downloads · timeout %ss · data dir %s",
+            api_mode,
+            settings.max_upload_mb,
+            settings.global_concurrency,
+            settings.upload_timeout,
+            settings.data_dir,
         )
 
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        stop_event.set()
+        if maintenance_task is not None:
+            maintenance_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance_task
+        download.cancel_all()
         await bot.session.close()
 
 
