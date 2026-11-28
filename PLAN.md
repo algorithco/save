@@ -19,6 +19,19 @@
 
 ---
 
+### Implementation status
+
+| Phase | Status | Notes |
+|---|---|---|
+| 0 — Setup | ✅ | venv, bundled `bin/`, `.env`, requirements |
+| 1 — MVP | ✅ | link → yt-dlp → send, progress, cleanup |
+| 2 — Speed | ✅ | `-N 16`, aria2c, buffers, throttle detection, live bar, semaphore, `file_id` cache |
+| 3 — Coverage | ✅ | gallery-dl engine, engine router + fallbacks, quality/audio/circle modes, `/playlist` |
+| 4 — Scale | ✅ | Local Bot API (2000 MB), SQLite cache, optional cobalt, cookies/impersonate hooks |
+| 5 — Polish | ✅ | admin stats/broadcast/blocklist, rate limits, disk watchdog, auto-update script, Docker, graceful shutdown |
+
+---
+
 ## 2. Platform coverage
 
 ### Tier 1 — yt-dlp (video/audio, ~1,000+ sites)
@@ -174,7 +187,7 @@ savebot/
 - `--impersonate` + optional cookies for Instagram/Twitter private content.
 
 ### Phase 5 — Polish (ongoing)
-- Admin stats, blocklist, per-user quotas, disk watchdog.
+- Admin stats, blocklist, per-user rate limits, disk watchdog.
 - Auto-update yt-dlp nightly (it breaks often — **nightly channel recommended**).
 - Metrics/logging, graceful shutdown, Docker deployment.
 

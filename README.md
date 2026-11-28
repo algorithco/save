@@ -2,14 +2,30 @@
 
 A Telegram bot that downloads media from almost any platform, fast.
 
-Send it a link → get the file back, with a live progress bar.
+Send it a link → get the file back, with a live progress bar. Voice messages,
+video notes, and videos can also be searched with Shazam to find the full
+official track.
 
-## Supported platforms
+## Features
 
-Anything **yt-dlp** supports (1,000+ sites): YouTube, TikTok, Instagram,
-X/Twitter, Facebook, Reddit, Twitch, Vimeo, SoundCloud, VK, Bilibili, Tumblr,
-Kick, Dailymotion, Pinterest, and more — plus direct `.mp4` / `.m3u8` / image
-URLs.
+- **1,000+ sites** through **yt-dlp** (YouTube, TikTok, Instagram, X/Twitter,
+  Facebook, Reddit, Twitch, Vimeo, SoundCloud, VK, Bilibili, Kick, and more).
+- **Image posts and albums** through **gallery-dl** (Instagram, Pinterest,
+  Pixiv, Tumblr, DeviantArt, Bluesky, Reddit, X/Twitter, VK, Facebook).
+- **Optional cobalt fast path** for a self-hosted cobalt instance.
+- **Playlist support** with a configurable item cap (`/playlist <url>`).
+- **Shazam recognition** from voice messages, video notes, videos, or the
+  “🎵 Musiqani yuklash” button under a downloaded video.
+- **Modes**: auto (best quality), fast (≤720p), audio-only (M4A), and circle
+  video (Telegram video note, trimmed to 60 s).
+- **Live progress**, cancellation button, `file_id` cache for instant repeat
+  links, and automatic compression/splitting under the upload cap.
+- **Local Bot API Server** support: uploads up to 2000 MB instead of 50 MB.
+- **Admin tools**: `/stats`, `/broadcast`, `/block`, `/unblock`, `/blocklist`,
+  `/cleanup`.
+- **Maintenance loop**: stale temp dirs, partial files, and old cache rows are
+  cleaned automatically; a disk-space floor is enforced.
+- **Anti-spam throttle** and persistent blocklist middleware.
 
 ## Quick start
 
@@ -18,7 +34,7 @@ URLs.
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 2. local tools (ffmpeg, deno for YouTube, aria2c) - see PLAN.md Phase 0
+# 2. local tools (ffmpeg, deno for YouTube, aria2c) — see PLAN.md Phase 0
 #    binaries are expected in ./bin
 
 # 3. configure
@@ -28,37 +44,117 @@ cp .env.example .env      # then paste your BOT_TOKEN from @BotFather
 .venv/bin/python -m bot.main
 ```
 
+Run the tests with:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `/start` | Main menu |
+| `/settings` | Choose quality/format mode |
+| `/playlist <url>` | Download the first `PLAYLIST_LIMIT` items |
+| `/help` | Help |
+| `/stats` | Admin: uptime, active jobs, cache, disk |
+| `/broadcast <text>` | Admin: send to all known users (or reply to a message) |
+| `/block <id> [reason]` | Admin: block a user |
+| `/unblock <id>` | Admin: unblock a user |
+| `/blocklist` | Admin: list blocked users |
+| `/cleanup` | Admin: run maintenance now |
+| `/ping` | Latency check |
+
+## Raising the upload limit (50 MB → 2000 MB with Local Bot API)
+
+Telegram's cloud Bot API (`api.telegram.org`) limits bot uploads to **50 MB**.
+Running a local `telegram-bot-api` server raises the cap to **2000 MB**.
+
+1. Get `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from
+   [my.telegram.org/apps](https://my.telegram.org/apps) and add them to `.env`.
+2. Start the Local Bot API server (requires Docker access):
+   ```bash
+   docker compose up -d telegram-bot-api
+   ```
+3. Log out your bot token from the cloud API **once** (required by Telegram
+   before switching to a local server):
+   ```bash
+   .venv/bin/python scripts/bot_api_logout.py
+   ```
+4. Enable the local endpoint in `.env` and restart the bot:
+   ```env
+   BOT_API_URL=http://127.0.0.1:8082
+   BOT_API_LOCAL=true
+   MAX_UPLOAD_MB=2000
+   ```
+
+To run both the bot and the Bot API server in Docker:
+
+```bash
+docker compose up -d --build
+```
+
 ## Configuration (`.env`)
 
 | Key | Default | Meaning |
 |---|---|---|
 | `BOT_TOKEN` | — | from [@BotFather](https://t.me/botfather) |
 | `ADMIN_IDS` | — | comma-separated admin user IDs |
-| `MAX_UPLOAD_MB` | `50` | Telegram cloud Bot API upload cap |
+| `BOT_API_URL` | — | Local Bot API base URL (e.g. `http://127.0.0.1:8082`) |
+| `BOT_API_LOCAL` | `true` (when `BOT_API_URL` set) | enable local Bot API mode in `aiogram` |
+| `BOT_API_DATA_DIR` | `DATA_DIR/bot-api` | path shared with the Local Bot API container |
+| `MAX_UPLOAD_MB` | `50` (`2000` if `BOT_API_URL` set) | upload cap in MB |
+| `UPLOAD_TIMEOUT` | `120` (`1800` if `BOT_API_URL` set) | HTTP upload timeout in seconds |
 | `GLOBAL_CONCURRENCY` | `4` | parallel downloads across all users |
+| `USER_RATE_LIMIT` | `0.7` | seconds between expensive updates per user; `0` disables |
+| `PLAYLIST_LIMIT` | `5` | max items per `/playlist` request |
+| `GALLERY_LIMIT` | `10` | max files per image/album post |
+| `CLEANUP_TTL_HOURS` | `6` | delete temp job dirs older than this |
+| `CACHE_TTL_DAYS` | `30` | delete cache rows older than this; `0` disables |
+| `MIN_FREE_DISK_MB` | `500` | refuse new jobs below this free-space floor |
+| `MAINTENANCE_INTERVAL` | `3600` | seconds between cleanup passes |
 | `DATA_DIR` | `./data` | temp download directory |
+| `COBALT_API_URL` | — | optional self-hosted cobalt base URL |
+| `COBALT_API_KEY` | — | optional cobalt API key |
+| `YTDLP_COOKIES` | — | optional Netscape cookies file for private content |
+| `YTDLP_IMPERSONATE` | — | e.g. `chrome`; requires `pip install curl_cffi` |
+| `USE_ARIA2C` | auto | use aria2c multi-connection downloads when available |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` |
 
-## Architecture
+## Updating extractors
 
+yt-dlp breaks when sites change. Update it without restarting the bot:
+
+```bash
+./scripts/update_ytdlp.sh
 ```
-link → engines/router → yt-dlp | gallery-dl | cobalt
-                      → engines/postprocess (ffmpeg, only if oversized)
-                      → uploader (sendVideo / sendAudio / sendDocument)
+
+A nightly cron entry is recommended:
+
+```cron
+0 4 * * * /path/to/savebot/scripts/update_ytdlp.sh >> /path/to/savebot/data/update.log 2>&1
 ```
-
-Speed comes from: `-N 16` concurrent fragments, a 1 MB download buffer,
-throttle detection, h264/mp4 format selection (no remux), a `file_id` cache
-for repeat links, and `ffmpeg -c copy` instead of re-encoding.
-
-See **PLAN.md** for the full design, phases, and the 50 MB → 2000 MB upgrade
-path (Local Bot API server).
 
 ## Project layout
 
 ```
-bot/            aiogram handlers + config
-engines/        yt-dlp wrapper, ffmpeg post-processing
+bot/            aiogram handlers, middlewares, config, keyboards
+core/           cache, users/blocklist, disk limits, maintenance
+engines/        router, yt-dlp, gallery-dl, cobalt, ffmpeg, Shazam
+scripts/        helpers (cloud API logOut, yt-dlp updater, Bot API launcher)
 uploader.py     chooses the right Telegram send* method
+docker-compose.yml  bot + Local Bot API server (2000 MB limit)
+Dockerfile      container image for the bot
 bin/            local binaries (gitignored)
-data/           temp downloads (gitignored)
+data/           temp downloads, cache, prefs (gitignored)
 ```
+
+## Notes / limits
+
+- Instagram, X/Twitter, and similar sites often require cookies or
+  `YTDLP_IMPERSONATE=chrome` plus `curl_cffi`.
+- YouTube JS challenges may require `deno` in `./bin` or on `PATH`.
+- `file_id` caching works best for single videos/audio; albums are cached
+  per item.
+- The bot is intended for personal use. Respect each platform's terms.

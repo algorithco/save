@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
-import html
+import asyncio
 import logging
 from pathlib import Path
+from typing import Awaitable, Callable, Iterable, Sequence
 
 import aiohttp
 from aiogram import Bot
-from aiogram.types import BufferedInputFile, FSInputFile
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import (
+    BufferedInputFile,
+    FSInputFile,
+    InlineKeyboardMarkup,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+)
+
+from bot.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +30,15 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 TELEGRAM_VIDEO_EXTS = {".mp4", ".mov", ".m4v"}  # what Telegram renders inline
 
 THUMB_MAX_BYTES = 200_000  # Telegram rejects thumbnails larger than this
+PHOTO_MAX_BYTES = 10 * 1024 * 1024  # Telegram sendPhoto limit is 10 MB
+MEDIA_GROUP_MAX = 10
+
+_IMAGE_MAGIC = (
+    b"\xff\xd8\xff",       # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"GIF8",               # GIF
+    b"RIFF",               # WebP (RIFF....WEBP)
+)
 
 
 async def fetch_thumbnail(url: str | None) -> BufferedInputFile | None:
@@ -25,7 +46,7 @@ async def fetch_thumbnail(url: str | None) -> BufferedInputFile | None:
     if not url:
         return None
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=4)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
@@ -33,16 +54,37 @@ async def fetch_thumbnail(url: str | None) -> BufferedInputFile | None:
                 data = await resp.read()
         if not data or len(data) > THUMB_MAX_BYTES:
             return None
+        if not data.startswith(_IMAGE_MAGIC):
+            return None
         return BufferedInputFile(data, filename="thumb.jpg")
     except Exception:  # noqa: BLE001 - thumbnails are pure polish
         log.debug("thumbnail fetch failed", exc_info=True)
         return None
 
 
-def caption_for(title: str, source_url: str) -> str:
-    safe_title = html.escape(title[:300])
-    safe_url = html.escape(source_url, quote=True)
-    return f"🎬 <b>{safe_title}</b>\n\n<a href=\"{safe_url}\">Source link</a>"
+def caption_for(bot_username: str | None = None) -> str:
+    """Clean media caption containing only the bot's @username."""
+    if not bot_username:
+        return ""
+    handle = bot_username.lstrip("@")
+    return f"@{handle}" if handle else ""
+
+
+async def _with_retry(call: Callable[[], Awaitable[Message]]) -> Message:
+    for attempt in range(3):
+        try:
+            return await call()
+        except TelegramRetryAfter as exc:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(exc.retry_after + 0.5)
+        except (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError) as exc:
+            if attempt == 2:
+                raise
+            delay = 2 ** attempt
+            log.warning("telegram request failed (%s); retrying in %ss", exc, delay)
+            await asyncio.sleep(delay)
+    raise RuntimeError("unreachable")  # pragma: no cover
 
 
 async def send_media(
@@ -52,46 +94,277 @@ async def send_media(
     caption: str,
     thumbnail: BufferedInputFile | None = None,
     duration: int | None = None,
-) -> None:
+    width: int | None = None,
+    height: int | None = None,
+    title: str | None = None,
+    performer: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    request_timeout: int | None = None,
+) -> Message:
     """Send `path` using the most appropriate Telegram method."""
     ext = path.suffix.lower()
     size = path.stat().st_size
     file = FSInputFile(path)
+    timeout = request_timeout if request_timeout is not None else settings.upload_timeout
+    text_caption = caption or None
+
+    if ext == ".gif":
+        try:
+            return await _with_retry(
+                lambda: bot.send_animation(
+                    chat_id=chat_id,
+                    animation=file,
+                    caption=text_caption,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    thumbnail=thumbnail,
+                    reply_markup=reply_markup,
+                    request_timeout=timeout,
+                )
+            )
+        except TelegramBadRequest:
+            log.info("sendAnimation rejected; falling back to document", exc_info=True)
 
     if ext in TELEGRAM_VIDEO_EXTS:
-        await bot.send_video(
-            chat_id=chat_id,
-            video=file,
-            caption=caption,
-            supports_streaming=True,
-            thumbnail=thumbnail,
-            duration=duration,
-        )
-        return
+        try:
+            return await _with_retry(
+                lambda: bot.send_video(
+                    chat_id=chat_id,
+                    video=file,
+                    caption=text_caption,
+                    supports_streaming=True,
+                    thumbnail=thumbnail,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    reply_markup=reply_markup,
+                    request_timeout=timeout,
+                )
+            )
+        except TelegramBadRequest:
+            log.info("sendVideo rejected; falling back to document", exc_info=True)
 
     if ext in AUDIO_EXTS:
-        await bot.send_audio(
-            chat_id=chat_id,
-            audio=file,
-            caption=caption,
-            thumbnail=thumbnail,
-            duration=duration,
-        )
-        return
+        try:
+            return await _with_retry(
+                lambda: bot.send_audio(
+                    chat_id=chat_id,
+                    audio=file,
+                    caption=text_caption,
+                    thumbnail=thumbnail,
+                    duration=duration,
+                    title=title,
+                    performer=performer,
+                    reply_markup=reply_markup,
+                    request_timeout=timeout,
+                )
+            )
+        except TelegramBadRequest:
+            log.info("sendAudio rejected; falling back to document", exc_info=True)
 
-    if ext in IMAGE_EXTS and size <= 10 * 1024 * 1024:
-        await bot.send_photo(
-            chat_id=chat_id,
-            photo=file,
-            caption=caption,
-            thumbnail=thumbnail,
-        )
-        return
+    if ext in IMAGE_EXTS and size <= PHOTO_MAX_BYTES:
+        try:
+            return await _with_retry(
+                lambda: bot.send_photo(
+                    chat_id=chat_id,
+                    photo=file,
+                    caption=text_caption,
+                    reply_markup=reply_markup,
+                    request_timeout=timeout,
+                )
+            )
+        except TelegramBadRequest:
+            log.info("sendPhoto rejected; falling back to document", exc_info=True)
 
-    # Anything else (webm, mkv, zip, ...) goes as a document.
-    await bot.send_document(
-        chat_id=chat_id,
-        document=file,
-        caption=caption,
-        thumbnail=thumbnail,
+    return await _with_retry(
+        lambda: bot.send_document(
+            chat_id=chat_id,
+            document=file,
+            caption=text_caption,
+            thumbnail=thumbnail,
+            reply_markup=reply_markup,
+            request_timeout=timeout,
+        )
     )
+
+
+def extract_file_id(msg: Message) -> tuple[str, str] | None:
+    """Extract `(kind, file_id)` from a sent Telegram message."""
+    if msg.video:
+        return ("video", msg.video.file_id)
+    if msg.audio:
+        return ("audio", msg.audio.file_id)
+    if msg.photo:
+        return ("photo", msg.photo[-1].file_id)
+    if msg.document:
+        return ("document", msg.document.file_id)
+    if msg.video_note:
+        return ("video_note", msg.video_note.file_id)
+    if msg.animation:
+        return ("animation", msg.animation.file_id)
+    return None
+
+
+async def send_cached_media(
+    bot: Bot,
+    chat_id: int,
+    kind: str,
+    file_id: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    """Instantly resend already-uploaded media by Telegram `file_id`."""
+    text_caption = caption or None
+    if kind == "video_note":
+        return await _with_retry(
+            lambda: bot.send_video_note(
+                chat_id=chat_id,
+                video_note=file_id,
+            )
+        )
+    if kind == "animation":
+        return await _with_retry(
+            lambda: bot.send_animation(
+                chat_id=chat_id,
+                animation=file_id,
+                caption=text_caption,
+                reply_markup=reply_markup,
+            )
+        )
+    if kind == "video":
+        return await _with_retry(
+            lambda: bot.send_video(
+                chat_id=chat_id,
+                video=file_id,
+                caption=text_caption,
+                supports_streaming=True,
+                reply_markup=reply_markup,
+            )
+        )
+    if kind == "audio":
+        return await _with_retry(
+            lambda: bot.send_audio(
+                chat_id=chat_id,
+                audio=file_id,
+                caption=text_caption,
+                reply_markup=reply_markup,
+            )
+        )
+    if kind == "photo":
+        return await _with_retry(
+            lambda: bot.send_photo(
+                chat_id=chat_id,
+                photo=file_id,
+                caption=text_caption,
+                reply_markup=reply_markup,
+            )
+        )
+    return await _with_retry(
+        lambda: bot.send_document(
+            chat_id=chat_id,
+            document=file_id,
+            caption=text_caption,
+            reply_markup=reply_markup,
+        )
+    )
+
+
+def _group_media(paths: Sequence[Path], caption: str) -> list[list]:
+    """Build up to 10-item media groups for photos and videos."""
+    photos = [p for p in paths if p.suffix.lower() in IMAGE_EXTS and p.suffix.lower() != ".gif"]
+    videos = [p for p in paths if p.suffix.lower() in TELEGRAM_VIDEO_EXTS]
+    groups: list[list] = []
+
+    for chunk_start in range(0, len(photos), MEDIA_GROUP_MAX):
+        chunk = photos[chunk_start:chunk_start + MEDIA_GROUP_MAX]
+        if len(chunk) < 2:
+            continue  # sendMediaGroup requires 2–10 items
+        media = []
+        for index, path in enumerate(chunk):
+            media.append(
+                InputMediaPhoto(
+                    media=FSInputFile(path),
+                    caption=caption if not groups and index == 0 else None,
+                )
+            )
+        groups.append(media)
+
+    for chunk_start in range(0, len(videos), MEDIA_GROUP_MAX):
+        chunk = videos[chunk_start:chunk_start + MEDIA_GROUP_MAX]
+        if len(chunk) < 2:
+            continue
+        media = []
+        for index, path in enumerate(chunk):
+            media.append(
+                InputMediaVideo(
+                    media=FSInputFile(path),
+                    supports_streaming=True,
+                    caption=caption if not groups and index == 0 else None,
+                )
+            )
+        groups.append(media)
+
+    return groups
+
+
+async def send_gallery(
+    bot: Bot,
+    chat_id: int,
+    paths: Iterable[Path],
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    request_timeout: int | None = None,
+) -> list[Message]:
+    """Send a set of images/videos, using Telegram albums where possible."""
+    path_list = [path for path in paths if path.exists() and path.stat().st_size > 0]
+    if not path_list:
+        return []
+
+    timeout = request_timeout if request_timeout is not None else settings.upload_timeout
+    sent: list[Message] = []
+    groups = _group_media(path_list, caption)
+    grouped_paths = {
+        str(item.media.path)
+        for group in groups
+        for item in group
+        if isinstance(item.media, FSInputFile)
+    }
+
+    for group in groups:
+        try:
+            messages = await bot.send_media_group(
+                chat_id=chat_id,
+                media=group,
+                request_timeout=timeout,
+            )
+            sent.extend(messages)
+        except TelegramBadRequest:
+            log.info("media group rejected; falling back to individual sends", exc_info=True)
+            for item in group:
+                if isinstance(item.media, FSInputFile):
+                    sent.append(
+                        await send_media(
+                            bot,
+                            chat_id=chat_id,
+                            path=item.media.path,
+                            caption=item.caption or "",
+                            request_timeout=timeout,
+                        )
+                    )
+
+    for path in path_list:
+        if str(path) in grouped_paths:
+            continue
+        sent.append(
+            await send_media(
+                bot,
+                chat_id=chat_id,
+                path=path,
+                caption=caption if not sent else "",
+                reply_markup=reply_markup if not sent else None,
+                request_timeout=timeout,
+            )
+        )
+
+    return sent

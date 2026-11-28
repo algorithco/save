@@ -1,0 +1,56 @@
+"""Inline keyboards for SaveBot UI."""
+
+from __future__ import annotations
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from bot.prefs import MODE_LABELS, Mode
+
+
+def start_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚙️ Sifat rejimi", callback_data="ui:settings"),
+                InlineKeyboardButton(text="📖 Qo‘llanma", callback_data="ui:help"),
+            ],
+        ]
+    )
+
+
+def back_home_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚙️ Sifat rejimi", callback_data="ui:settings"),
+                InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="ui:home"),
+            ],
+        ]
+    )
+
+
+def settings_keyboard(current: Mode) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for mode, label in MODE_LABELS.items():
+        prefix = "✓ " if mode == current else ""
+        rows.append(
+            [InlineKeyboardButton(text=f"{prefix}{label}", callback_data=f"ui:mode:{mode}")]
+        )
+    rows.append([InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="ui:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def cancel_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✖️ Bekor qilish", callback_data=f"dl:cancel:{user_id}")]
+        ]
+    )
+
+
+def music_button_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎵 Musiqani yuklash", callback_data="dl:music")]
+        ]
+    )

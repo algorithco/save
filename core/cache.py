@@ -1,0 +1,222 @@
+"""Persistent URL -> Telegram file_id cache backed by SQLite.
+
+When a media file is uploaded to Telegram once, Telegram returns a `file_id`.
+Resending by `file_id` is instantaneous (no download, no ffmpeg, no upload).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from bot.config import settings
+
+# Query parameters that are purely tracking/sharing noise and don't change the media.
+_TRACKING_PARAMS = frozenset({
+    "si",
+    "igsh",
+    "igshid",
+    "fbclid",
+    "gclid",
+    "mc_cid",
+    "mc_eid",
+    "feature",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "s",
+    "_r",
+    "_t",
+    "is_from_webapp",
+    "sender_device",
+})
+
+
+@dataclass(frozen=True)
+class CachedMedia:
+    file_id: str
+    kind: str  # "video" | "audio" | "photo" | "document" | "video_note"
+
+
+def normalize_url(url: str) -> str:
+    """Normalize a media URL so tracking params / trailing slashes match the same entry."""
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower() or "https"
+    netloc = parsed.netloc.lower()
+
+    # Canonicalize youtu.be/<id> -> www.youtube.com/watch?v=<id>
+    if netloc in {"youtu.be", "www.youtu.be"} and parsed.path.strip("/"):
+        video_id = parsed.path.strip("/").split("/")[0]
+        return f"https://www.youtube.com/watch?v={video_id}"
+
+    # Canonicalize mobile/bare youtube hosts
+    if netloc in {"m.youtube.com", "youtube.com"}:
+        netloc = "www.youtube.com"
+
+    path = parsed.path.rstrip("/") or "/"
+    drop_params = set(_TRACKING_PARAMS)
+    if netloc.endswith("youtube.com"):
+        drop_params.add("t")
+
+    query_items = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_") and k.lower() not in drop_params
+    ]
+    query_items.sort()
+    query = urlencode(query_items)
+
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def make_key(url: str, mode: str) -> str:
+    norm = normalize_url(url)
+    return hashlib.sha256(f"{mode}:{norm}".encode("utf-8")).hexdigest()
+
+
+def _db_path() -> Path:
+    return settings.data_dir / "cache.db"
+
+
+def _connect() -> sqlite3.Connection:
+    path = _db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS media_cache (
+            cache_key   TEXT PRIMARY KEY,
+            url         TEXT NOT NULL,
+            mode        TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            file_id     TEXT NOT NULL,
+            hits        INTEGER NOT NULL DEFAULT 0,
+            created_at  INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS video_music (
+            video_file_id TEXT PRIMARY KEY,
+            music_kind    TEXT NOT NULL,
+            music_file_id TEXT NOT NULL,
+            created_at    INTEGER NOT NULL
+        )
+        """
+    )
+    return conn
+
+
+def get(url: str, mode: str) -> CachedMedia | None:
+    """Look up a cached Telegram `file_id` for `(url, mode)`."""
+    key = make_key(url, mode)
+    with closing(_connect()) as conn, conn:
+        row = conn.execute(
+            "SELECT kind, file_id FROM media_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE media_cache SET hits = hits + 1 WHERE cache_key = ?",
+            (key,),
+        )
+        return CachedMedia(kind=row[0], file_id=row[1])
+
+
+def put(url: str, mode: str, kind: str, file_id: str) -> None:
+    """Store or update the `file_id` for `(url, mode)`."""
+    key = make_key(url, mode)
+    norm = normalize_url(url)
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO media_cache (cache_key, url, mode, kind, file_id, hits, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                kind = excluded.kind,
+                file_id = excluded.file_id,
+                created_at = excluded.created_at
+            """,
+            (key, norm, mode, kind, file_id, int(time.time())),
+        )
+
+
+def delete(url: str, mode: str) -> None:
+    """Remove a stale cache entry (e.g., if Telegram rejects an expired file_id)."""
+    key = make_key(url, mode)
+    with closing(_connect()) as conn, conn:
+        conn.execute("DELETE FROM media_cache WHERE cache_key = ?", (key,))
+
+
+def get_url_by_file_id(file_id: str) -> str | None:
+    """Find the original source URL for a cached `file_id`."""
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT url FROM media_cache WHERE file_id = ? LIMIT 1",
+            (file_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+
+def get_music_for_video(video_file_id: str) -> CachedMedia | None:
+    """Return the cached official track `file_id` previously matched for `video_file_id`."""
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT music_kind, music_file_id FROM video_music WHERE video_file_id = ?",
+            (video_file_id,),
+        ).fetchone()
+        return CachedMedia(kind=row[0], file_id=row[1]) if row else None
+
+
+def link_video_music(video_file_id: str, music_kind: str, music_file_id: str) -> None:
+    """Associate a video `file_id` with its recognized official track `file_id`."""
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO video_music (video_file_id, music_kind, music_file_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(video_file_id) DO UPDATE SET
+                music_kind = excluded.music_kind,
+                music_file_id = excluded.music_file_id,
+                created_at = excluded.created_at
+            """,
+            (video_file_id, music_kind, music_file_id, int(time.time())),
+        )
+
+
+def delete_music_for_video(video_file_id: str) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute("DELETE FROM video_music WHERE video_file_id = ?", (video_file_id,))
+
+
+def stats() -> dict[str, int]:
+    """Return cache counters used by `/stats`."""
+    with closing(_connect()) as conn:
+        media = conn.execute("SELECT COUNT(*), COALESCE(SUM(hits), 0) FROM media_cache").fetchone()
+        music = conn.execute("SELECT COUNT(*) FROM video_music").fetchone()
+    return {
+        "media": int(media[0]) if media else 0,
+        "hits": int(media[1]) if media else 0,
+        "music": int(music[0]) if music else 0,
+    }
+
+
+def purge(older_than_days: int) -> int:
+    """Delete cache rows older than `older_than_days`; returns rows removed."""
+    if older_than_days <= 0:
+        return 0
+    cutoff = int(time.time()) - older_than_days * 86400
+    with closing(_connect()) as conn, conn:
+        cur = conn.execute("DELETE FROM media_cache WHERE created_at < ?", (cutoff,))
+        removed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        cur = conn.execute("DELETE FROM video_music WHERE created_at < ?", (cutoff,))
+        removed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    return removed
