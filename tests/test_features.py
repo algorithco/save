@@ -120,6 +120,31 @@ class YtdlpCommandTests(unittest.TestCase):
             files = ytdlp._collect_files(root)
             self.assertEqual(files, [root / "a.mp4"])
 
+    def test_search_command_walks_results_until_one_plays(self) -> None:
+        cmd = ytdlp._search_cmd("Artist - Title", Path("/tmp/job"), "audio")
+        self.assertIn("--max-downloads", cmd)
+        self.assertIn("1", cmd)
+        self.assertIn("--ignore-errors", cmd)
+        self.assertIn("ytsearch5:Artist - Title", cmd)
+        self.assertIn("after_move:", " ".join(cmd))
+
+    def test_official_audio_falls_back_across_sources(self) -> None:
+        from bot.handlers import recognize
+
+        track = SimpleNamespace(artist="Artist", title="Title")
+        calls: list[str] = []
+
+        async def fake_search(query, out_dir, mode="audio", limit=5, prefix="ytsearch"):
+            calls.append(prefix)
+            if prefix != "scsearch":
+                raise ytdlp.DownloadError("Bu kontent yopiq yoki akkauntga kirishni talab qiladi.")
+            return Path("/tmp/found.m4a"), MagicMock()
+
+        with patch("bot.handlers.recognize.ytdlp.search_and_download", side_effect=fake_search):
+            path, _job = asyncio.run(recognize._download_official_audio(track, Path("/tmp")))
+        self.assertEqual(path, Path("/tmp/found.m4a"))
+        self.assertEqual(calls, ["ytsearch", "ytsearch", "scsearch"])
+
     def test_base_cmd_can_disable_aria2c(self) -> None:
         with patch("engines.ytdlp._aria2c_available", return_value=True):
             with_aria2 = ytdlp._base_cmd()
