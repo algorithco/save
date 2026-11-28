@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -29,9 +30,14 @@ class AuthMiddleware(BaseMiddleware):
                 elif isinstance(event, Message):
                     await event.answer("🚫 Siz bloklangansiz.")
                 return None
-            try:
-                users.touch(user.id, user.username, user.first_name)
-            except Exception:  # noqa: BLE001 - registry must never break updates
-                log.debug("could not record user %s", user.id, exc_info=True)
+            # The gate is in-memory, so a repeat update costs a dict lookup;
+            # the (rare) write happens off the event loop.
+            if users.claim_touch(user.id):
+                try:
+                    await asyncio.to_thread(
+                        users.touch, user.id, user.username, user.first_name
+                    )
+                except Exception:  # noqa: BLE001 - registry must never break updates
+                    log.debug("could not record user %s", user.id, exc_info=True)
 
         return await handler(event, data)

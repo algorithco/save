@@ -47,17 +47,30 @@ async def _get_bot_name(bot: Bot) -> str:
     return (await bot.me()).username or ""
 
 
+# (search prefix, query suffix) tried in order; the first playable hit wins.
+_AUDIO_SOURCES = (
+    ("ytsearch", "official audio"),
+    ("ytsearch", ""),
+    ("scsearch", ""),
+)
+
+
 async def _download_official_audio(track: shazam.RecognizedTrack, out_dir: Path) -> tuple[Path, ytdlp.Job]:
-    queries = [
-        f"ytsearch1:{track.artist} - {track.title} official audio",
-        f"ytsearch1:{track.artist} - {track.title}",
-    ]
+    """Find and download the full track, falling back across sources and hits.
+
+    A single `ytsearch1:` used to be enough, but the top hit for a song is often
+    private, region-locked or DRM-protected — that failed the whole request even
+    though a dozen other uploads of the same track were playable.
+    """
+    base = f"{track.artist} - {track.title}".strip(" -")
     last_exc: Exception | None = None
-    for query in queries:
+    for prefix, suffix in _AUDIO_SOURCES:
+        query = f"{base} {suffix}".strip()
         try:
-            return await ytdlp.download(query, out_dir, mode="audio")
+            return await ytdlp.search_and_download(query, out_dir, mode="audio", prefix=prefix)
         except ytdlp.DownloadError as exc:
             last_exc = exc
+            log.info("%s search failed for %r: %s", prefix, query, exc)
     raise last_exc or ytdlp.DownloadError("Qo‘shiqni yuklab bo‘lmadi.")
 
 
@@ -115,6 +128,17 @@ async def _recognize_and_send(
 
     try:
         audio_path, audio_job = await _download_official_audio(track, work_dir / "track")
+    except ytdlp.DownloadError as exc:
+        if cover_task and not cover_task.done():
+            cover_task.cancel()
+        # Say *which* song was found: the user's own file was fine, only the
+        # fetch of the full track failed.
+        await edit_status(
+            status,
+            f"🎵 <b>{html.escape(track.display_name)}</b>\n"
+            f"❌ Original versiyani yuklab bo‘lmadi: {html.escape(str(exc))}",
+        )
+        return
     except BaseException:
         if cover_task and not cover_task.done():
             cover_task.cancel()

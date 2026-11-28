@@ -141,9 +141,19 @@ def _video_encode_cmd(src: Path, dst: Path, target_bytes: int, duration: float, 
     video_kbps = max(16, int(total_kbps - audio_kbps))
     video_kbps = min(video_kbps, 6000)  # quality ceiling - no point going higher
 
+    # Retries also shrink the frame, not just the bitrate: dropping to ~70%
+    # pixels looks far better than the same 70% bitrate at full resolution,
+    # and fewer pixels encode faster. Attempt 1 keeps the source resolution.
+    filters: list[str] = []
+    if scale < 1.0:
+        width = f"trunc(iw*{scale:.3f}/2)*2"
+        height = f"trunc(ih*{scale:.3f}/2)*2"
+        filters = ["-vf", f"scale={width}:{height}"]
+
     return [
         settings.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(src),
+        *filters,
         "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{video_kbps}k",
         "-c:a", "aac", "-b:a", f"{audio_kbps}k",
         "-movflags", "+faststart",

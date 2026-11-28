@@ -28,6 +28,7 @@ YTDLP = [sys.executable, "-m", "yt_dlp"]
 
 PROBE_TIMEOUT = 45
 DOWNLOAD_TIMEOUT = 1800  # 30 minutes max per job
+SEARCH_LIMIT = 5  # results walked before giving up on a search query
 _META_PREFIX = "__META__:"
 _ITEM_PREFIX = "__ITEM__:"
 
@@ -517,6 +518,75 @@ async def download(
         else:
             raise
     return items[0]
+
+
+def _search_cmd(
+    query: str,
+    dest_dir: Path,
+    mode: Mode,
+    limit: int = SEARCH_LIMIT,
+    prefix: str = "ytsearch",
+) -> list[str]:
+    """Command that downloads the first *playable* hit for `query`.
+
+    Search tops are regularly private, region-locked, live or DRM-protected.
+    Walking several results with `--ignore-errors --max-downloads 1` stops at
+    the first one that actually downloads instead of failing the request.
+    """
+    cmd = [
+        *_base_cmd(playlist=True),
+        *SPEED_FLAGS,
+        "-f", format_for_mode(mode),
+        "--no-simulate",
+        "--no-quiet",
+        "--newline",
+        "--no-mtime",
+        "--yes-playlist",
+        "--playlist-end", str(limit),
+        "--max-downloads", "1",
+        "--ignore-errors",
+        "--match-filter", "!is_live",
+    ]
+    if mode == "audio":
+        cmd += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
+    else:
+        cmd += ["--merge-output-format", "mp4"]
+    cmd += [
+        "--print", _ITEM_TEMPLATE,
+        "-o", str(dest_dir / "%(id)s.%(ext)s"),
+        f"{prefix}{limit}:{query}",
+    ]
+    return cmd
+
+
+async def search_and_download(
+    query: str,
+    dest_dir: Path,
+    mode: Mode = "audio",
+    limit: int = SEARCH_LIMIT,
+    prefix: str = "ytsearch",
+) -> tuple[Path, Job]:
+    """Download the first result of `query` that is actually playable."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    items: list[tuple[int, Path, Job]] = []
+
+    async def _on_line(line: str) -> None:
+        parsed = _parse_item_line(line, query)
+        if parsed is not None:
+            items.append(parsed)
+
+    cmd = _search_cmd(query, dest_dir, mode, limit, prefix)
+    _, stderr = await _run_ytdlp(cmd, _on_line)
+
+    existing = [
+        entry for entry in items
+        if entry[1].exists() and entry[1].stat().st_size > 0
+    ]
+    if not existing:
+        raise DownloadError(_human_error(stderr))
+    existing.sort(key=lambda entry: (entry[0] or 10**9, str(entry[1])))
+    _, path, job = existing[0]
+    return path, job
 
 
 async def download_playlist(

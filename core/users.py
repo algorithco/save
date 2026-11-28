@@ -13,43 +13,63 @@ from pathlib import Path
 from typing import Iterable
 
 from bot.config import settings
+from core import db
+
+# A user's `last_seen` only feeds `/stats` and `/broadcast`, so recording it a
+# couple of times a minute is plenty. The auth middleware runs on *every*
+# update, and a disk write per update is pure waste.
+TOUCH_INTERVAL_SECONDS = 120
 
 
 def _db_path() -> Path:
     return settings.data_dir / "users.db"
 
 
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id    INTEGER PRIMARY KEY,
+        username   TEXT,
+        first_name TEXT,
+        first_seen INTEGER NOT NULL,
+        last_seen  INTEGER NOT NULL,
+        updates    INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS blocked (
+        user_id    INTEGER PRIMARY KEY,
+        reason     TEXT,
+        blocked_at INTEGER NOT NULL
+    )
+    """,
+)
+
+
 def _connect() -> sqlite3.Connection:
-    path = _db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            user_id    INTEGER PRIMARY KEY,
-            username   TEXT,
-            first_name TEXT,
-            first_seen INTEGER NOT NULL,
-            last_seen  INTEGER NOT NULL,
-            updates    INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS blocked (
-            user_id    INTEGER PRIMARY KEY,
-            reason     TEXT,
-            blocked_at INTEGER NOT NULL
-        )
-        """
-    )
-    return conn
+    return db.connect(_db_path(), _SCHEMA)
 
 
 _seen_this_run: set[int] = set()
 _blocked_cache: set[int] | None = None
+_touched: dict[int, float] = {}
+
+
+def claim_touch(user_id: int, interval: float = TOUCH_INTERVAL_SECONDS) -> bool:
+    """In-memory gate: True only when `user_id` is due for a registry write.
+
+    Called on every update, so it must never touch the database itself.
+    """
+    now = time.time()
+    last = _touched.get(user_id)
+    if last is not None and now - last < interval:
+        return False
+    if len(_touched) > 10_000:
+        cutoff = now - interval
+        for stale in [key for key, seen in _touched.items() if seen < cutoff]:
+            _touched.pop(stale, None)
+    _touched[user_id] = now
+    return True
 
 
 def touch(user_id: int, username: str | None = None, first_name: str | None = None) -> None:
@@ -153,6 +173,7 @@ def _reset_cache() -> None:
     global _blocked_cache
     _blocked_cache = None
     _seen_this_run.clear()
+    _touched.clear()
 
 
 def bulk_add(ids: Iterable[int]) -> None:  # pragma: no cover - utility
