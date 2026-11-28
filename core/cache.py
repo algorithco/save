@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from bot.config import settings
+from core import db
 
 # Query parameters that are purely tracking/sharing noise and don't change the media.
 _TRACKING_PARAMS = frozenset({
@@ -83,35 +84,31 @@ def _db_path() -> Path:
     return settings.data_dir / "cache.db"
 
 
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS media_cache (
+        cache_key   TEXT PRIMARY KEY,
+        url         TEXT NOT NULL,
+        mode        TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        file_id     TEXT NOT NULL,
+        hits        INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS video_music (
+        video_file_id TEXT PRIMARY KEY,
+        music_kind    TEXT NOT NULL,
+        music_file_id TEXT NOT NULL,
+        created_at    INTEGER NOT NULL
+    )
+    """,
+)
+
+
 def _connect() -> sqlite3.Connection:
-    path = _db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS media_cache (
-            cache_key   TEXT PRIMARY KEY,
-            url         TEXT NOT NULL,
-            mode        TEXT NOT NULL,
-            kind        TEXT NOT NULL,
-            file_id     TEXT NOT NULL,
-            hits        INTEGER NOT NULL DEFAULT 0,
-            created_at  INTEGER NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS video_music (
-            video_file_id TEXT PRIMARY KEY,
-            music_kind    TEXT NOT NULL,
-            music_file_id TEXT NOT NULL,
-            created_at    INTEGER NOT NULL
-        )
-        """
-    )
-    return conn
+    return db.connect(_db_path(), _SCHEMA)
 
 
 def get(url: str, mode: str) -> CachedMedia | None:

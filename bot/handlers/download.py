@@ -132,6 +132,41 @@ def _item_from_job(path: Path, job: ytdlp.Job) -> MediaItem:
     )
 
 
+def _take_thumb_task(item: MediaItem) -> asyncio.Task[BufferedInputFile | None] | None:
+    """Pop a preview task the engine started while it was downloading."""
+    task = item.extra.pop("thumb_task", None)
+    return task if isinstance(task, asyncio.Task) else None
+
+
+def _discard_thumb_task(item: MediaItem) -> None:
+    task = _take_thumb_task(item)
+    if task is not None:
+        task.cancel()
+
+
+async def _thumbnail_for(item: MediaItem, timeout: float = 2.0) -> BufferedInputFile | None:
+    """Return a preview for `item`, waiting at most `timeout` seconds.
+
+    yt-dlp announces the thumbnail URL before the download starts, so the fetch
+    usually runs alongside the download and is already done by delivery time.
+    """
+    task = _take_thumb_task(item)
+    if task is not None:
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            task.cancel()
+            return None
+        except Exception:  # noqa: BLE001 - previews are pure polish
+            return None
+    if not item.thumbnail:
+        return None
+    try:
+        return await asyncio.wait_for(fetch_thumbnail(item.thumbnail), timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _remember_cache(source_url: str, mode: Mode, message: Message) -> None:
     extracted = extract_file_id(message)
     if extracted is None:
@@ -333,6 +368,7 @@ async def _download_with_ytdlp(
 ) -> list[MediaItem]:
     meta: ytdlp.Job | None = None
     last_edit = 0.0
+    thumb_task: asyncio.Task[BufferedInputFile | None] | None = None
 
     def _header(job: ytdlp.Job | None) -> str:
         source = html.escape(job.extractor) if job and job.extractor else "Media"
@@ -340,9 +376,13 @@ async def _download_with_ytdlp(
         return f"⬇️ <b>{source}</b>  ·  ⏱ {dur}\n"
 
     async def on_meta(job: ytdlp.Job) -> None:
-        nonlocal meta, last_edit
+        nonlocal meta, last_edit, thumb_task
         meta = job
         last_edit = time.monotonic()
+        if thumb_task is None and job.thumbnail:
+            # Overlap the preview fetch with the download instead of paying for
+            # it serially right before the upload.
+            thumb_task = asyncio.create_task(fetch_thumbnail(job.thumbnail))
         await _edit(status, f"{_header(job)}\n<i>Yuklanmoqda…</i>", reply_markup=kb)
 
     async def on_progress(pct: float, speed: str | None, eta: str | None) -> None:
@@ -358,14 +398,23 @@ async def _download_with_ytdlp(
             line += f"  ·  {eta}"
         await _edit(status, f"{_header(meta)}\n{line}", reply_markup=kb)
 
-    path, job = await ytdlp.download(
-        url,
-        job_dir,
-        mode=mode,
-        on_meta=on_meta,
-        on_progress=on_progress,
-    )
-    return [_item_from_job(path, job)]
+    try:
+        path, job = await ytdlp.download(
+            url,
+            job_dir,
+            mode=mode,
+            on_meta=on_meta,
+            on_progress=on_progress,
+        )
+    except BaseException:
+        if thumb_task is not None:
+            thumb_task.cancel()
+        raise
+
+    item = _item_from_job(path, job)
+    if thumb_task is not None:
+        item.extra["thumb_task"] = thumb_task
+    return [item]
 
 
 async def _run_playlist(
@@ -449,6 +498,7 @@ async def _deliver_items(
         raise EngineError("Yuklash tugadi, lekin fayl topilmadi.")
 
     if mode == "circle" and len(items) == 1 and items[0].path.suffix.lower() in VIDEO_EXTS:
+        _discard_thumb_task(items[0])
         await _deliver_circle(bot, status, source_url, items[0])
         if delete_status:
             try:
@@ -515,11 +565,8 @@ async def _deliver_items(
         raise EngineError(_oversize_hint())
 
     thumbnail: BufferedInputFile | None = None
-    if len(prepared) == 1 and prepared[0].thumbnail:
-        try:
-            thumbnail = await asyncio.wait_for(fetch_thumbnail(prepared[0].thumbnail), timeout=2.0)
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-            thumbnail = None
+    if len(prepared) == 1:
+        thumbnail = await _thumbnail_for(prepared[0])
 
     await _edit(status, "⬆️ <b>Telegramga yuborilmoqda…</b>", reply_markup=None)
     bot_name = _bot_username

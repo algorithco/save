@@ -238,6 +238,13 @@ class LimitsAndUsersTests(unittest.TestCase):
             self.assertTrue(fresh.exists())
             self.assertTrue(protected.exists())
 
+    def test_claim_touch_gates_registry_writes(self) -> None:
+        users._reset_cache()
+        self.assertTrue(users.claim_touch(5, interval=60))
+        self.assertFalse(users.claim_touch(5, interval=60))
+        self.assertTrue(users.claim_touch(5, interval=0))
+        users._reset_cache()
+
     def test_user_registry_and_blocklist(self) -> None:
         with TemporaryDirectory() as tmp:
             with patch("core.users._db_path", return_value=Path(tmp) / "users.db"):

@@ -41,17 +41,38 @@ _IMAGE_MAGIC = (
 )
 
 
+_thumbnail_session: aiohttp.ClientSession | None = None
+
+
+def _thumbnail_session_for_reuse() -> aiohttp.ClientSession:
+    """One session for preview downloads, so TLS setup isn't redone per thumbnail."""
+    global _thumbnail_session
+    if _thumbnail_session is None or _thumbnail_session.closed:
+        _thumbnail_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=4),
+            connector=aiohttp.TCPConnector(limit=16, ttl_dns_cache=300),
+        )
+    return _thumbnail_session
+
+
+async def close_shared_session() -> None:
+    """Close the reused preview session on shutdown."""
+    global _thumbnail_session
+    session = _thumbnail_session
+    _thumbnail_session = None
+    if session is not None and not session.closed:
+        await session.close()
+
+
 async def fetch_thumbnail(url: str | None) -> BufferedInputFile | None:
     """Download a preview image, returning None on any failure."""
     if not url:
         return None
     try:
-        timeout = aiohttp.ClientTimeout(total=4)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.read()
+        async with _thumbnail_session_for_reuse().get(url) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.read()
         if not data or len(data) > THUMB_MAX_BYTES:
             return None
         if not data.startswith(_IMAGE_MAGIC):

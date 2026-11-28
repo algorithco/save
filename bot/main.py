@@ -21,6 +21,7 @@ from bot.handlers import admin, download, recognize, start
 from bot.middlewares.auth import AuthMiddleware
 from bot.middlewares.throttle import ThrottleMiddleware
 from core import maintenance
+from uploader import close_shared_session
 
 log = logging.getLogger("savebot")
 
@@ -128,6 +129,7 @@ async def main() -> None:
             with suppress(asyncio.CancelledError):
                 await maintenance_task
         download.cancel_all()
+        await close_shared_session()
         await bot.session.close()
 
 
