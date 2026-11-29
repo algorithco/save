@@ -60,6 +60,49 @@ class ChoicesTests(unittest.TestCase):
 
 
 class MenuFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_song_name_displays_the_existing_five_option_picker(self):
+        message = MagicMock(spec=Message)
+        message.text = "BODIEV Karavan"
+        message.from_user = SimpleNamespace(id=987)
+        message.chat = SimpleNamespace(id=10)
+        status = MagicMock(spec=Message)
+        message.answer = AsyncMock(return_value=status)
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cache, "settings", replace(cache.settings, data_dir=Path(tmp))),
+            patch.object(music, "find_by_name", return_value=music.select(TRACK, CANDIDATES)) as find,
+            patch.object(recognize, "edit_status") as edit,
+            patch.object(shazam, "recognize_file") as identify,
+            patch.object(ytdlp, "download") as download,
+        ):
+            await recognize.on_music_text(message)
+        find.assert_awaited_once_with("BODIEV Karavan")
+        identify.assert_not_awaited()
+        download.assert_not_awaited()
+        keyboard = edit.await_args.kwargs["reply_markup"]
+        self.assertEqual(len(keyboard.inline_keyboard[1]), 5)
+        self.assertNotIn(987, recognize._active_users)
+
+    async def test_name_search_handles_title_only_artist_names_and_typos(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cache, "settings", replace(cache.settings, data_dir=Path(tmp))),
+            patch.object(ytdlp, "search", return_value=CANDIDATES) as search,
+        ):
+            for query in ("Karavan", "Караван", "BODIEV Karavon", "BODIEV"):
+                choices = await music.find_by_name(query)
+                self.assertEqual(len(choices.variants), 5)
+                self.assertIsNotNone(choices.clip)
+            before = search.await_count
+            await music.find_by_name("  bodiev  karavon ")
+            self.assertEqual(search.await_count, before)
+
+    async def test_plain_text_does_not_capture_links_or_commands(self):
+        for text in ("https://youtu.be/id", "Mana video https://youtu.be/id", "/playlist https://example.com", "/start", "   "):
+            self.assertFalse(recognize.is_music_text(SimpleNamespace(text=text)))
+        for text in ("Караван", "Shape of You", "O‘zbekiston", "  BODIEV  "):
+            self.assertTrue(recognize.is_music_text(SimpleNamespace(text=text)))
+
     async def test_recognition_displays_choices_without_downloading(self):
         status = MagicMock(spec=Message)
         choices = music.select(TRACK, CANDIDATES)

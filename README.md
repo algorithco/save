@@ -8,6 +8,8 @@ track and choose from up to five recordings or its music video.
 
 ## Features
 
+- **Song search by name** in plain text, with up to five selectable recordings and a music video when available.
+
 - **1,000+ sites** through **yt-dlp** (YouTube, TikTok, Instagram, X/Twitter,
   Facebook, Reddit, Twitch, Vimeo, SoundCloud, VK, Bilibili, Kick, and more).
 - **Image posts and albums** through **gallery-dl** (Instagram, Pinterest,

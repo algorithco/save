@@ -254,7 +254,7 @@ async def on_text(message: Message, bot: Bot) -> None:
     match = ytdlp.URL_RE.search(text)
     if not match:
         await message.answer(
-            "📎 Menga video yoki audio havolasini yuboring.\n\n"
+            "🎵 Qo‘shiq nomini yozing yoki video/audio havolasini yuboring.\n\n"
             "<i>Masalan:</i> <code>https://youtu.be/dQw4w9WgXcQ</code>"
         )
         return

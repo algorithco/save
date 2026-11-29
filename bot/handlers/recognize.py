@@ -53,7 +53,7 @@ async def _get_bot_name(bot: Bot) -> str:
 
 
 def _menu_text(payload: dict) -> str:
-    name = f"{payload['artist']} — {payload['title']}"
+    name = " — ".join(part for part in (payload["artist"], payload["title"]) if part)
     lines = [f"🎵 <b>{html.escape(name)}</b>", ""]
     for index, item in enumerate(payload["variants"], start=1):
         duration = item["duration"]
@@ -87,6 +87,37 @@ async def _recognize_and_send(
     payload = asdict(choices)
     menu_id = cache.save_music_menu(chat_id, payload, video_file_id)
     await _show_menu(status, menu_id, payload)
+
+
+def is_music_text(message: Message) -> bool:
+    text = (message.text or "").strip()
+    return bool(text) and not text.startswith("/") and ytdlp.URL_RE.search(text) is None
+
+
+@router.message(is_music_text)
+async def on_music_text(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id in _active_users:
+        await message.answer("⏳ Oldingi qidiruv tugashini kuting.")
+        return
+    _active_users.add(user_id)
+    status: Message | None = None
+    try:
+        status = await message.answer("🔎 <b>Musiqa qidirilmoqda…</b>")
+        async with get_semaphore():
+            choices = await music.find_by_name(message.text or "")
+        payload = asdict(choices)
+        menu_id = cache.save_music_menu(message.chat.id, payload)
+        await _show_menu(status, menu_id, payload)
+    except EngineError as exc:
+        if status is not None:
+            await edit_status(status, f"❌ {html.escape(str(exc))}")
+    except Exception:  # noqa: BLE001
+        log.exception("music title search failed for chat %s", message.chat.id)
+        if status is not None:
+            await edit_status(status, "❌ Qidiruv bajarilmadi. Qo‘shiq yoki ijrochi nomini qayta yozing.")
+    finally:
+        _active_users.discard(user_id)
 
 
 @router.message(F.voice | F.video_note | F.video | (F.document & F.document.mime_type.startswith("video/")))

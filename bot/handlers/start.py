@@ -18,6 +18,7 @@ def _welcome_text(user_id: int) -> str:
     mode_label = MODE_LABELS[get_mode(user_id)]
     return (
         "<b>SaveBot</b> — video, audio va musiqa topuvchi tezkor bot.\n\n"
+        "🔎 <b>Qo‘shiq yoki ijrochi nomini yozing</b> — 5 tagacha variantni topib beraman.\n"
         "📎 <b>Havola yuboring</b> — video, audio yoki rasm/albom yuklab beraman.\n"
         "🎵 <b>Ovozli xabar, aylana video yoki video yuboring</b> — ichidagi musiqani topib, variantlarini ko‘rsataman.\n"
         "📥 <b>/playlist</b> — playlistdan bir nechta elementni yuklab beraman.\n\n"
@@ -35,7 +36,8 @@ def _help_text() -> str:
         "Twitch, Vimeo, SoundCloud, VK, Pinterest, Pixiv, Tumblr, "
         "DeviantArt, Bluesky va 1000+ boshqa manbalar.\n"
         "Rasm va albomlar <b>gallery-dl</b>, videolar <b>yt-dlp</b> orqali olinadi.\n\n"
-        "<b>Musiqa topish (Shazam):</b>\n"
+        "<b>Musiqa qidirish:</b>\n"
+        "• Qo‘shiq yoki ijrochi nomini yozing. Masalan: <code>BODIEV Karavan</code>.\n"
         "• Ovozli xabar, aylana video yoki oddiy video tashlang — qo‘shiqning 5 tagacha variantini topib beraman.\n"
         "• Video ostidagi <b>🎵 Musiqani topish</b> tugmasi orqali undagi musiqani qidiring.\n"
         "• Raqamli tugmalar audioni, <b>🎞 Video</b> esa topilgan klipni yuboradi.\n"

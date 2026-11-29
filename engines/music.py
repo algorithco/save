@@ -6,6 +6,8 @@ import asyncio
 import re
 import unicodedata
 from dataclasses import asdict, dataclass
+from difflib import SequenceMatcher
+from typing import Awaitable, Callable
 from weakref import WeakValueDictionary
 
 from core import cache
@@ -18,6 +20,7 @@ _CYRILLIC = str.maketrans({
     "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
     "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
     "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "қ": "q", "ғ": "g", "ў": "o", "ҳ": "h", "ң": "ng", "ү": "u", "ұ": "u", "ө": "o", "і": "i",
 })
 _search_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -45,10 +48,17 @@ def _matches(track: shazam.RecognizedTrack, result: ytdlp.SearchResult) -> bool:
     artist_words = _words(artist)
     title_match = _words(result.title)
     artist_match = title_match | _words(result.uploader)
+    if not artist_words:
+        title_match = artist_match
+    matched = sum(
+        any(word == candidate or (len(word) >= 5 and SequenceMatcher(None, word, candidate).ratio() >= 0.84)
+            for candidate in title_match)
+        for word in title_words
+    )
     return (
-        bool(title_words) and len(title_words & title_match) / len(title_words) >= 0.75
-        and bool(artist_words & artist_match)
-        and (result.duration is None or 20 <= result.duration <= 1200)
+        bool(title_words) and matched / len(title_words) >= 0.75
+        and (not artist_words or bool(artist_words & artist_match))
+        and (result.duration is None or result.duration > 0)
     )
 
 
@@ -97,9 +107,11 @@ def select(track: shazam.RecognizedTrack, candidates: list[ytdlp.SearchResult]) 
     return MusicChoices(track.artist, track.title, variants, clip)
 
 
-async def _search_choices(track: shazam.RecognizedTrack) -> MusicChoices:
-    base = f"{track.artist} - {track.title}"
-    queries = (base, f"{base} sped up slowed", f"{base} acoustic remix", f"{base} official music video")
+async def _search_choices(track: shazam.RecognizedTrack, *, name_only: bool = False) -> MusicChoices:
+    base = f"{track.artist} - {track.title}".strip(" -")
+    queries = (base, f"{base} official music video")
+    if not name_only:
+        queries += (f"{base} sped up slowed", f"{base} acoustic remix")
     tasks = [asyncio.create_task(ytdlp.search(query, limit=12)) for query in queries]
     candidates: list[ytdlp.SearchResult] = []
     errors: list[ytdlp.DownloadError] = []
@@ -110,8 +122,9 @@ async def _search_choices(track: shazam.RecognizedTrack) -> MusicChoices:
             except ytdlp.DownloadError as exc:
                 errors.append(exc)
             choices = select(track, candidates)
-            if len({_version(item.title) for item in choices.variants}) == 5 and choices.clip is not None:
-                break
+            if len(choices.variants) == 5 and choices.clip is not None:
+                if name_only or len({_version(item.title) for item in choices.variants}) == 5:
+                    break
     finally:
         for task in tasks:
             task.cancel()
@@ -129,8 +142,7 @@ async def _search_choices(track: shazam.RecognizedTrack) -> MusicChoices:
     return choices
 
 
-async def find_choices(track: shazam.RecognizedTrack) -> MusicChoices:
-    key = f"{track.artist.casefold()}:{track.title.casefold()}"
+async def _cached_choices(key: str, search: Callable[[], Awaitable[MusicChoices]]) -> MusicChoices:
     lock = _search_locks.setdefault(key, asyncio.Lock())
     async with lock:
         saved = cache.get_music_catalog(key)
@@ -140,6 +152,22 @@ async def find_choices(track: shazam.RecognizedTrack) -> MusicChoices:
                 [ytdlp.SearchResult(**item) for item in saved["variants"]],
                 ytdlp.SearchResult(**saved["clip"]) if saved["clip"] is not None else None,
             )
-        choices = await _search_choices(track)
+        choices = await search()
         cache.save_music_catalog(key, asdict(choices))
         return choices
+
+
+async def find_choices(track: shazam.RecognizedTrack) -> MusicChoices:
+    key = f"{track.artist.casefold()}:{track.title.casefold()}"
+    return await _cached_choices(key, lambda: _search_choices(track))
+
+
+async def find_by_name(query: str) -> MusicChoices:
+    query = " ".join(query.split())
+    if not _words(query):
+        raise ytdlp.DownloadError("Qo‘shiq yoki ijrochi nomini yozing.")
+    if len(query) > 200:
+        raise ytdlp.DownloadError("Qidiruvni qisqaroq yozing: qo‘shiq va ijrochi nomi yetarli.")
+    key = "name:" + " ".join(sorted(_words(query)))
+    track = shazam.RecognizedTrack(artist="", title=query, shazam_key=key)
+    return await _cached_choices(key, lambda: _search_choices(track, name_only=True))

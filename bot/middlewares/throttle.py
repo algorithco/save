@@ -8,9 +8,6 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
-from engines import ytdlp
-
-
 class ThrottleMiddleware(BaseMiddleware):
     def __init__(self, interval: float = 0.7, max_entries: int = 10_000) -> None:
         self.interval = max(0.0, interval)
@@ -30,7 +27,7 @@ class ThrottleMiddleware(BaseMiddleware):
                 getattr(event, attr, None) is not None
                 for attr in ("voice", "video_note", "video", "document", "audio", "photo")
             )
-            return has_media or bool(ytdlp.URL_RE.search(text))
+            return has_media or bool(text)
         return False
 
     def _prune(self) -> None:
