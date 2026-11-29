@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from bot.config import settings
 from bot.keyboards.inline import back_home_keyboard, settings_keyboard, start_keyboard
-from bot.prefs import MODE_LABELS, Mode, get_mode, set_mode
+from bot.prefs import MODE_LABELS, get_mode, set_mode
 
 router = Router()
 
@@ -20,7 +21,7 @@ def _welcome_text(user_id: int) -> str:
         "📎 <b>Havola yuboring</b> — video, audio yoki rasm/albom yuklab beraman.\n"
         "🎵 <b>Ovozli xabar, aylana video yoki video yuboring</b> — ichidagi original musiqani topib beraman.\n"
         "📥 <b>/playlist</b> — playlistdan bir nechta elementni yuklab beraman.\n\n"
-        f"⚙️ <b>Joriy rejim:</b> {mode_label}\n"
+        f"⚙️ <b>Video sifati:</b> {mode_label}\n"
         f"📦 <b>Maksimal hajm:</b> {settings.max_upload_mb} MB\n\n"
         "<i>Masalan:</i> <code>https://youtu.be/dQw4w9WgXcQ</code>"
     )
@@ -36,7 +37,8 @@ def _help_text() -> str:
         "Rasm va albomlar <b>gallery-dl</b>, videolar <b>yt-dlp</b> orqali olinadi.\n\n"
         "<b>Musiqa topish (Shazam):</b>\n"
         "• Ovozli xabar, aylana video yoki oddiy video tashlang — qo‘shiqning to‘liq original versiyasini topib beraman.\n"
-        "• Havola orqali yuklangan har bir video ostida ham <b>🎵 Musiqani yuklash</b> tugmasi chiqadi.\n\n"
+        "• Video ostidagi <b>🎵 Musiqani topish</b> tugmasi orqali undagi musiqani qidiring.\n"
+        "• <b>⭕ Aylana video</b> tugmasi videoning dastlabki 60 soniyasidan aylana video yasaydi.\n\n"
         "<b>Playlist:</b>\n"
         "• <code>/playlist &lt;havola&gt;</code> — birinchi bir nechta elementni yuklaydi "
         f"(hozir {settings.playlist_limit} ta).\n\n"
@@ -50,14 +52,12 @@ def _help_text() -> str:
 
 def _settings_text(user_id: int) -> str:
     current = MODE_LABELS[get_mode(user_id)]
-    from bot.prefs import CIRCLE_MAX_SECONDS
     return (
-        "<b>⚙️ Yuklash rejimi</b>\n\n"
+        "<b>⚙️ Video sifati</b>\n\n"
         f"Hozirgi tanlov: <b>{current}</b>\n\n"
         "• <b>Auto</b> — qisqa videolarda tezkor bitta oqim, uzun videolarda eng yaxshi sifat\n"
-        "• <b>Tezkor (720p)</b> — minimal hajm va eng yuqori tezlik\n"
-        "• <b>Faqat audio</b> — videodan faqat audio (M4A) ajratib oladi\n"
-        f"• <b>Aylana video</b> — Telegram aylana (video_note) formatiga o'giradi (max {CIRCLE_MAX_SECONDS}s)"
+        "• <b>Tezkor (720p)</b> — kichikroq hajm va tez yuklash\n\n"
+        "Musiqa va aylana video tugmalari yuklangan video ostida chiqadi."
     )
 
 
@@ -107,7 +107,11 @@ async def cb_settings(call: CallbackQuery) -> None:
 async def cb_set_mode(call: CallbackQuery) -> None:
     uid = call.from_user.id
     raw_mode = (call.data or "").split("ui:mode:", 1)[-1]
-    mode: Mode = set_mode(uid, raw_mode)  # type: ignore[arg-type]
-    if call.message:
-        await call.message.edit_text(_settings_text(uid), reply_markup=settings_keyboard(mode))
+    mode = set_mode(uid, raw_mode)
+    if isinstance(call.message, Message):
+        try:
+            await call.message.edit_text(_settings_text(uid), reply_markup=settings_keyboard(mode))
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message.lower():
+                raise
     await call.answer(f"Tanlandi: {MODE_LABELS[mode]}")

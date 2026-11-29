@@ -85,6 +85,7 @@ class Settings:
     cobalt_api_url: str
     cobalt_api_key: str
     ytdlp_cookies: Path | None
+    ytdlp_youtube_cookies: Path | None
     ytdlp_impersonate: str
     use_aria2c: bool
 
@@ -117,6 +118,8 @@ class Settings:
         bot_api_data_dir = _path("BOT_API_DATA_DIR", data_dir / "bot-api")
         cookies = os.getenv("YTDLP_COOKIES", "").strip()
         cookies_path = _path("YTDLP_COOKIES", BASE_DIR) if cookies else None
+        youtube_cookies = os.getenv("YTDLP_YOUTUBE_COOKIES", "").strip()
+        youtube_cookies_path = _path("YTDLP_YOUTUBE_COOKIES", BASE_DIR) if youtube_cookies else None
         aria2c_available = (BASE_DIR / "bin" / "aria2c").exists() or bool(shutil.which("aria2c"))
 
         return cls(
@@ -142,6 +145,7 @@ class Settings:
             cobalt_api_url=os.getenv("COBALT_API_URL", "").strip().rstrip("/"),
             cobalt_api_key=os.getenv("COBALT_API_KEY", "").strip(),
             ytdlp_cookies=cookies_path,
+            ytdlp_youtube_cookies=youtube_cookies_path,
             ytdlp_impersonate=os.getenv("YTDLP_IMPERSONATE", "").strip(),
             use_aria2c=_bool("USE_ARIA2C", aria2c_available),
             data_dir=data_dir,

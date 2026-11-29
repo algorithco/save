@@ -228,7 +228,6 @@ CIRCLE_MAX_SEC = 60     # Telegram hard limit for video_note duration
 
 async def convert_to_circle(
     src: Path,
-    duration: float | None = None,
     max_sec: int = CIRCLE_MAX_SEC,
     size: int = CIRCLE_SIZE,
 ) -> Path | None:
@@ -236,15 +235,9 @@ async def convert_to_circle(
 
     * Crops to a centered square then scales to `size`×`size`.
     * Trims at `max_sec` seconds if the video is longer.
-    * Returns the output path, or None if the source is too long (> max_sec)
-      and trimming would leave the user with less than 1 second of content.
+    * Returns the output path, or None if conversion fails.
     """
-    if duration is None:
-        duration = await probe_duration(src)
-
-    # We still convert even if duration > max_sec — we just trim. Always pass
-    # `-t` because Telegram rejects video notes longer than 60 seconds even
-    # when ffprobe could not report the source duration.
+    # Always cap the output because Telegram rejects longer video notes.
     dst = src.with_name(f"{src.stem}.circle.mp4")
     trim_flag = ["-t", str(max_sec)]
 

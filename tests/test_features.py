@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,15 +15,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import SendPhoto
-from aiogram.types import Chat, Message, User
+from aiogram.methods import EditMessageText, SendPhoto
+from aiogram.types import Chat, FSInputFile, Message, User, Video
 
-from bot.handlers import admin
+from bot.handlers import admin, download, recognize, start
 from bot.middlewares.throttle import ThrottleMiddleware
 from core import cache, limits, users
 from engines import cobalt, gdl, postprocess, ytdlp
 from engines import router as engine_router
-from engines.base import EngineError
+from engines.base import EngineError, MediaItem
 from engines.router import Engine
 import uploader
 
@@ -129,8 +130,6 @@ class YtdlpCommandTests(unittest.TestCase):
         self.assertIn("after_move:", " ".join(cmd))
 
     def test_official_audio_falls_back_across_sources(self) -> None:
-        from bot.handlers import recognize
-
         track = SimpleNamespace(artist="Artist", title="Title")
         calls: list[str] = []
 
@@ -151,6 +150,190 @@ class YtdlpCommandTests(unittest.TestCase):
             without_aria2 = ytdlp._base_cmd(use_aria2c=False)
         self.assertIn("--downloader", with_aria2)
         self.assertNotIn("--downloader", without_aria2)
+
+
+    def test_youtube_session_and_filter_are_scoped_to_youtube(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "youtube.txt"
+            cookie_file.touch()
+            configured = replace(ytdlp.settings, ytdlp_cookies=None, ytdlp_youtube_cookies=cookie_file)
+            with patch.object(ytdlp, "settings", configured):
+                youtube = ytdlp._base_cmd(source="https://www.youtube.com/watch?v=123")
+                lookalike = ytdlp._base_cmd(source="https://youtube.com.example.com/watch?v=123")
+                youtube_search = ytdlp._search_cmd("music", Path(tmp), "audio")
+                soundcloud = ytdlp._search_cmd("music", Path(tmp), "audio", prefix="scsearch")
+        self.assertIn(str(cookie_file), youtube)
+        self.assertIn("availability~='^(public|unlisted)$'", youtube)
+        self.assertNotIn("--cookies", lookalike)
+        self.assertNotIn("--match-filter", lookalike)
+        self.assertIn("availability~='^(public|unlisted)$' & !is_live", youtube_search)
+        self.assertEqual(youtube_search.count("--match-filter"), 1)
+        self.assertNotIn("--cookies", soundcloud)
+        self.assertIn("!is_live", soundcloud)
+
+    def test_youtube_subprocess_cannot_overwrite_the_source_cookie_file(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "youtube.txt"
+            cookie_file.write_text("original")
+            configured = replace(ytdlp.settings, ytdlp_youtube_cookies=cookie_file)
+            with patch.object(ytdlp, "settings", configured):
+                command = ytdlp._base_cmd(source="https://youtu.be/123")
+                with ytdlp._request_cookie_copy(command) as request:
+                    request_cookie = Path(request[request.index("--cookies") + 1])
+                    self.assertEqual(request_cookie.read_text(), "original")
+                    request_cookie.write_text("updated")
+                self.assertFalse(request_cookie.exists())
+                self.assertEqual(cookie_file.read_text(), "original")
+
+    def test_youtube_bot_challenge_has_a_distinct_error(self) -> None:
+        error = ytdlp._download_error("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.")
+        self.assertIsInstance(error, ytdlp.YouTubeAuthenticationRequired)
+        self.assertNotIsInstance(
+            ytdlp._download_error("ERROR: [youtube] abc: This video is private."),
+            ytdlp.YouTubeAuthenticationRequired,
+        )
+
+    def test_empty_audio_search_reports_no_match(self) -> None:
+        with TemporaryDirectory() as tmp, patch.object(ytdlp, "_run_ytdlp", return_value=(0, "")):
+            with self.assertRaisesRegex(ytdlp.DownloadError, "mos audio topilmadi"):
+                asyncio.run(ytdlp.search_and_download("missing", Path(tmp), prefix="scsearch"))
+
+    def test_music_search_skips_blocked_youtube_and_preserves_challenge(self) -> None:
+        track = SimpleNamespace(artist="Artist", title="Title")
+        challenge = ytdlp.YouTubeAuthenticationRequired("YouTube sign-in required")
+        with patch.object(
+            ytdlp, "search_and_download",
+            side_effect=[challenge, ytdlp.DownloadError("No SoundCloud results")],
+        ) as search:
+            with self.assertRaises(ytdlp.YouTubeAuthenticationRequired) as ctx:
+                asyncio.run(recognize._download_official_audio(track, Path("/tmp")))
+        self.assertIs(ctx.exception, challenge)
+        self.assertEqual([call.kwargs["prefix"] for call in search.await_args_list], ["ytsearch", "scsearch"])
+
+    def test_gallery_fallback_does_not_hide_youtube_challenge(self) -> None:
+        challenge = ytdlp.YouTubeAuthenticationRequired("YouTube sign-in required")
+        with (
+            patch.object(download, "_edit"),
+            patch.object(download, "_download_with_ytdlp", side_effect=challenge),
+            patch.object(gdl, "download", side_effect=EngineError("Unsupported gallery")),
+        ):
+            with self.assertRaises(ytdlp.YouTubeAuthenticationRequired) as ctx:
+                asyncio.run(download._run(
+                    MagicMock(), MagicMock(), "https://youtu.be/abc", Path("/tmp"),
+                    "auto", MagicMock(), [Engine.YTDLP, Engine.GALLERY],
+                ))
+        self.assertIs(ctx.exception, challenge)
+
+
+class SettingsCallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selecting_current_mode_acknowledges_unchanged_message(self) -> None:
+        message = MagicMock(spec=Message)
+        message.edit_text = AsyncMock(side_effect=TelegramBadRequest(
+            method=EditMessageText(text="settings"),
+            message="Bad Request: message is not modified",
+        ))
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=42), data="ui:mode:fast", message=message, answer=AsyncMock(),
+        )
+        with patch.object(start, "set_mode", return_value="fast"), patch.object(start, "get_mode", return_value="fast"):
+            await start.cb_set_mode(callback)
+        callback.answer.assert_awaited_once_with(f"Tanlandi: {start.MODE_LABELS['fast']}")
+
+
+class VideoActionTests(unittest.IsolatedAsyncioTestCase):
+    def _video(self) -> Video:
+        return Video(file_id="source-file", file_unique_id="unique-video", width=640, height=360, duration=110)
+
+    def _callback(self) -> tuple[SimpleNamespace, MagicMock]:
+        message = MagicMock(spec=Message)
+        message.chat = SimpleNamespace(id=899)
+        message.message_id = 75
+        message.video = self._video()
+        message.document = None
+        status = MagicMock(spec=Message)
+        status.delete = AsyncMock()
+        message.reply = AsyncMock(return_value=status)
+        return SimpleNamespace(message=message, answer=AsyncMock()), status
+
+    async def test_fresh_and_cached_videos_have_both_actions(self) -> None:
+        url = "https://youtu.be/example"
+        sent = SimpleNamespace(video=self._video())
+        bot = MagicMock()
+        message = SimpleNamespace(text=url, chat=SimpleNamespace(id=899), from_user=SimpleNamespace(id=42))
+        status = SimpleNamespace(chat=message.chat, delete=AsyncMock())
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.mp4"
+            path.write_bytes(b"video")
+            item = MediaItem(path=path, width=640, height=360)
+            with (
+                patch.object(cache, "settings", replace(cache.settings, data_dir=Path(tmp))),
+                patch.object(download, "_bot_username", "savebot"),
+                patch.object(download, "_edit"),
+                patch.object(download, "send_media", return_value=sent) as fresh,
+                patch.object(download, "send_cached_media", return_value=sent) as cached,
+                patch.object(download, "get_mode", return_value="auto"),
+            ):
+                await download._deliver_items(bot, status, url, [item], "auto", MagicMock())
+                await download.on_text(message, bot)
+
+        for send in (fresh, cached):
+            keyboard = send.await_args.kwargs["reply_markup"]
+            self.assertEqual([button.callback_data for button in keyboard.inline_keyboard[0]], ["dl:music", "dl:circle"])
+
+    async def test_circle_button_replies_to_its_video_and_reuses_result(self) -> None:
+        callback, status = self._callback()
+        bot = MagicMock()
+        bot.send_video_note = AsyncMock(return_value=SimpleNamespace(video_note=SimpleNamespace(file_id="circle-file")))
+
+        async def fetch(_, video, directory, *, fallback_mode):
+            self.assertEqual(video.file_id, "source-file")
+            self.assertEqual(fallback_mode, "fast")
+            clip = directory / "source.mp4"
+            clip.write_bytes(b"source")
+            return clip
+
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "circle.mp4"
+            output.write_bytes(b"circle")
+            with (
+                patch.object(cache, "settings", replace(cache.settings, data_dir=Path(tmp))),
+                patch.object(download, "settings", replace(download.settings, data_dir=Path(tmp))),
+                patch.object(download, "_edit"),
+                patch.object(download, "_check_disk", return_value=None),
+                patch.object(download, "fetch_video_for_action", side_effect=fetch),
+                patch.object(postprocess, "convert_to_circle", return_value=output) as convert,
+                patch.object(postprocess, "probe_duration", return_value=61.0),
+            ):
+                await download.cb_video_circle(callback, bot)
+                await download.cb_video_circle(callback, bot)
+            self.assertFalse(list(Path(tmp).glob("circle_*")))
+
+        convert.assert_awaited_once()
+        status.delete.assert_awaited_once()
+        first, second = [request.kwargs for request in bot.send_video_note.await_args_list]
+        self.assertIsInstance(first["video_note"], FSInputFile)
+        self.assertEqual(first["duration"], 60)
+        self.assertEqual(first["reply_parameters"].message_id, 75)
+        self.assertEqual(second["video_note"], "circle-file")
+        self.assertEqual(second["reply_parameters"].message_id, 75)
+
+    async def test_music_button_reads_the_selected_video(self) -> None:
+        callback, _ = self._callback()
+        bot = MagicMock()
+        with TemporaryDirectory() as tmp:
+            with (
+                patch.object(cache, "settings", replace(cache.settings, data_dir=Path(tmp))),
+                patch.object(recognize, "settings", replace(recognize.settings, data_dir=Path(tmp))),
+                patch.object(recognize, "fetch_video_for_action", return_value=Path(tmp) / "original.mp4") as fetch,
+                patch.object(recognize, "_recognize_and_send") as recognize_and_send,
+            ):
+                await recognize.cb_video_music(callback, bot)
+            self.assertFalse(list(Path(tmp).glob("vshazam_*")))
+
+        self.assertEqual(fetch.await_args.args[1].file_id, "source-file")
+        self.assertEqual(fetch.await_args.kwargs["fallback_mode"], "audio")
+        self.assertEqual(recognize_and_send.await_args.kwargs["video_file_id"], "source-file")
+        callback.answer.assert_awaited_once()
 
 
 class GalleryTests(unittest.TestCase):
@@ -355,7 +538,7 @@ class CircleCommandTests(unittest.TestCase):
                 return ""
 
             with patch("engines.postprocess._run", side_effect=fake_run):
-                out = asyncio.run(postprocess.convert_to_circle(src, duration=None, max_sec=60))
+                out = asyncio.run(postprocess.convert_to_circle(src, max_sec=60))
             self.assertIsNotNone(out)
             self.assertIn("-t", captured[0])
             self.assertIn("60", captured[0])

@@ -14,9 +14,13 @@ import logging
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+from typing import Any, Awaitable, Callable, Iterator
+from urllib.parse import urlsplit
 
 from bot.config import settings
 from bot.prefs import Mode
@@ -96,6 +100,10 @@ class DownloadError(EngineError):
     """User-facing download failure."""
 
 
+class YouTubeAuthenticationRequired(DownloadError):
+    """YouTube is asking the bot server to sign in."""
+
+
 @dataclass
 class Job:
     url: str
@@ -136,14 +144,31 @@ def _curl_cffi_available() -> bool:
     return importlib.util.find_spec("curl_cffi") is not None
 
 
-def _base_cmd(playlist: bool = False, *, use_aria2c: bool = True) -> list[str]:
+def _base_cmd(
+    playlist: bool = False,
+    *,
+    use_aria2c: bool = True,
+    source: str = "",
+    match_filter: str = "",
+) -> list[str]:
     cmd = [*YTDLP, "--no-warnings", "--socket-timeout", "15"]
     if not playlist:
         cmd += ["--no-playlist"]
     if Path(settings.ffmpeg).exists() or "/" in settings.ffmpeg:
         cmd += ["--ffmpeg-location", settings.ffmpeg]
-    if settings.ytdlp_cookies and settings.ytdlp_cookies.exists():
-        cmd += ["--cookies", str(settings.ytdlp_cookies)]
+    cookies = settings.ytdlp_cookies
+    youtube_cookies = settings.ytdlp_youtube_cookies
+    if youtube_cookies is not None and youtube_cookies.is_file():
+        host = urlsplit(source).hostname or ""
+        if source == "ytsearch" or host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+            cookies = youtube_cookies
+            cmd.append("--ignore-config")
+            public_filter = "availability~='^(public|unlisted)$'"
+            match_filter = f"{public_filter} & {match_filter}" if match_filter else public_filter
+    if cookies is not None and cookies.is_file():
+        cmd += ["--cookies", str(cookies)]
+    if match_filter:
+        cmd += ["--match-filter", match_filter]
     if settings.ytdlp_impersonate:
         if _curl_cffi_available():
             cmd += ["--impersonate", settings.ytdlp_impersonate]
@@ -190,13 +215,16 @@ def _human_error(stderr: str) -> str:
     return msg[:300]
 
 
+def _download_error(stderr: str) -> DownloadError:
+    if re.search(r"sign in to confirm (?:you[’']re|you are) not a bot", stderr, re.IGNORECASE):
+        return YouTubeAuthenticationRequired("YouTube serverdan akkauntga kirishni talab qilmoqda.")
+    return DownloadError(_human_error(stderr))
+
+
 def format_for_mode(mode: Mode) -> str:
     if mode == "audio":
         return AUDIO_FORMAT
     if mode == "fast":
-        return FAST_FORMAT
-    if mode == "circle":
-        # Circle videos are ≤60s and become 384×384; 720p progressive is plenty
         return FAST_FORMAT
     return FORMAT
 
@@ -288,52 +316,73 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
+@contextmanager
+def _request_cookie_copy(cmd: list[str]) -> Iterator[list[str]]:
+    """Give yt-dlp a private copy because it writes back to the cookie file."""
+    source = settings.ytdlp_youtube_cookies
+    if source is None or "--cookies" not in cmd:
+        yield cmd
+        return
+    cookie_index = cmd.index("--cookies") + 1
+    if cmd[cookie_index] != str(source):
+        yield cmd
+        return
+    with TemporaryDirectory(prefix="savebot-youtube-") as directory:
+        request_cookie = Path(directory) / "cookies.txt"
+        copyfile(source, request_cookie)
+        request_cookie.chmod(0o600)
+        request_cmd = cmd.copy()
+        request_cmd[cookie_index] = str(request_cookie)
+        yield request_cmd
+
+
 async def _run_ytdlp(
     cmd: list[str],
     on_line: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[int, str]:
     """Run yt-dlp, streaming stdout lines to `on_line`; always cleans up."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_env(),
-    )
-    assert proc.stdout is not None
-    assert proc.stderr is not None
-
-    async def _read_stdout() -> None:
-        while True:
-            raw = await proc.stdout.readline()
-            if not raw:
-                break
-            line = raw.decode(errors="replace").strip()
-            if on_line is not None:
-                await on_line(line)
-
-    reader = asyncio.create_task(_read_stdout())
-    stderr_task = asyncio.create_task(proc.stderr.read())
-    try:
-        _, stderr = await asyncio.wait_for(
-            asyncio.gather(reader, stderr_task),
-            timeout=DOWNLOAD_TIMEOUT,
+    with _request_cookie_copy(cmd) as cmd:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_env(),
         )
-        await proc.wait()
-    except asyncio.TimeoutError as exc:
-        reader.cancel()
-        stderr_task.cancel()
-        await _terminate(proc)
-        raise DownloadError("Yuklash vaqti tugadi. Qisqaroq video yuborib ko‘ring.") from exc
-    except asyncio.CancelledError:
-        reader.cancel()
-        stderr_task.cancel()
-        await _terminate(proc)
-        raise
-    except Exception:
-        reader.cancel()
-        stderr_task.cancel()
-        await _terminate(proc)
-        raise
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        async def _read_stdout() -> None:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if on_line is not None:
+                    await on_line(line)
+
+        reader = asyncio.create_task(_read_stdout())
+        stderr_task = asyncio.create_task(proc.stderr.read())
+        try:
+            _, stderr = await asyncio.wait_for(
+                asyncio.gather(reader, stderr_task),
+                timeout=DOWNLOAD_TIMEOUT,
+            )
+            await proc.wait()
+        except asyncio.TimeoutError as exc:
+            reader.cancel()
+            stderr_task.cancel()
+            await _terminate(proc)
+            raise DownloadError("Yuklash vaqti tugadi. Qisqaroq video yuborib ko‘ring.") from exc
+        except asyncio.CancelledError:
+            reader.cancel()
+            stderr_task.cancel()
+            await _terminate(proc)
+            raise
+        except Exception:
+            reader.cancel()
+            stderr_task.cancel()
+            await _terminate(proc)
+            raise
 
     return proc.returncode or 0, stderr.decode(errors="replace")
 
@@ -347,7 +396,7 @@ def _download_cmd(
     use_aria2c: bool = True,
 ) -> list[str]:
     cmd = [
-        *_base_cmd(playlist=playlist, use_aria2c=use_aria2c),
+        *_base_cmd(playlist=playlist, use_aria2c=use_aria2c, source=url),
         *SPEED_FLAGS,
         "-f", format_for_mode(mode),
         "--no-simulate",
@@ -384,29 +433,33 @@ def _collect_files(dest_dir: Path) -> list[Path]:
 
 async def fetch_info(url: str) -> Job:
     """Probe a URL and return its metadata without downloading anything."""
-    cmd = [*_base_cmd(), "-4", "-J", url]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_env(),
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT)
-    except asyncio.TimeoutError as exc:
-        await _terminate(proc)
-        raise DownloadError("Havolani tekshirish cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
-    except asyncio.CancelledError:
-        await _terminate(proc)
-        raise
+    cmd = [*_base_cmd(source=url), "-4", "-J", url]
+    with _request_cookie_copy(cmd) as cmd:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_env(),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            await _terminate(proc)
+            raise DownloadError("Havolani tekshirish cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
+        except asyncio.CancelledError:
+            await _terminate(proc)
+            raise
 
     if proc.returncode != 0:
-        raise DownloadError(_human_error(stderr.decode(errors="replace")))
+        raise _download_error(stderr.decode(errors="replace"))
 
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise DownloadError("Video ma’lumotlarini o‘qib bo‘lmadi.") from exc
+
+    if not isinstance(data, dict):
+        raise DownloadError("Video ma’lumotlarini o‘qib bo‘lmadi.")
 
     width = data.get("width")
     height = data.get("height")
@@ -471,12 +524,12 @@ async def _download_once(
             if path.exists() and path.stat().st_size > 0
         ]
         if not existing:
-            raise DownloadError(_human_error(stderr))
+            raise _download_error(stderr)
         existing.sort(key=lambda entry: (entry[0] or 10**9, str(entry[1])))
         return [(path, job) for _, path, job in existing], stderr
 
     if returncode != 0:
-        raise DownloadError(_human_error(stderr))
+        raise _download_error(stderr)
 
     files = _collect_files(dest_dir)
     if not files:
@@ -534,7 +587,7 @@ def _search_cmd(
     the first one that actually downloads instead of failing the request.
     """
     cmd = [
-        *_base_cmd(playlist=True),
+        *_base_cmd(playlist=True, source=prefix, match_filter="!is_live"),
         *SPEED_FLAGS,
         "-f", format_for_mode(mode),
         "--no-simulate",
@@ -545,7 +598,6 @@ def _search_cmd(
         "--playlist-end", str(limit),
         "--max-downloads", "1",
         "--ignore-errors",
-        "--match-filter", "!is_live",
     ]
     if mode == "audio":
         cmd += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
@@ -583,7 +635,9 @@ async def search_and_download(
         if entry[1].exists() and entry[1].stat().st_size > 0
     ]
     if not existing:
-        raise DownloadError(_human_error(stderr))
+        if not stderr.strip():
+            raise DownloadError("Bu manbada mos audio topilmadi.")
+        raise _download_error(stderr)
     existing.sort(key=lambda entry: (entry[0] or 10**9, str(entry[1])))
     _, path, job = existing[0]
     return path, job

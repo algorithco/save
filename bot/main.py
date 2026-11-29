@@ -98,7 +98,7 @@ async def main() -> None:
         await bot.set_my_commands(
             [
                 BotCommand(command="start", description="Bosh menyu"),
-                BotCommand(command="settings", description="Sifat va format rejimi"),
+                BotCommand(command="settings", description="Video sifatini tanlash"),
                 BotCommand(command="playlist", description="Playlistdan bir nechta media"),
                 BotCommand(command="help", description="Qo‘llanma"),
             ]

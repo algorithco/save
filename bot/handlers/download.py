@@ -8,15 +8,19 @@ import logging
 import shutil
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile, CallbackQuery, Document, FSInputFile, InlineKeyboardMarkup, Message, ReplyParameters, Video,
+)
 
 from bot.config import settings
-from bot.keyboards.inline import cancel_keyboard, music_button_keyboard
-from bot.prefs import Mode, get_mode
+from bot.keyboards.inline import cancel_keyboard, video_actions_keyboard
+from bot.prefs import VideoQuality, get_mode
 from core import cache, limits
 from engines import cobalt, gdl, postprocess, ytdlp
 from engines import router as engine_router
@@ -29,6 +33,7 @@ from uploader import (
     caption_for,
     extract_file_id,
     fetch_thumbnail,
+    get_video_media,
     send_cached_media,
     send_gallery,
     send_media,
@@ -39,6 +44,7 @@ router = Router()
 
 _semaphore: asyncio.Semaphore | None = None
 _active_tasks: dict[int, asyncio.Task[None]] = {}
+_active_circles: set[tuple[int, str]] = set()
 _bot_username: str = ""
 
 EDIT_INTERVAL = 1.5  # seconds between progress edits (1 msg/sec chat limit)
@@ -138,12 +144,6 @@ def _take_thumb_task(item: MediaItem) -> asyncio.Task[BufferedInputFile | None] 
     return task if isinstance(task, asyncio.Task) else None
 
 
-def _discard_thumb_task(item: MediaItem) -> None:
-    task = _take_thumb_task(item)
-    if task is not None:
-        task.cancel()
-
-
 async def _thumbnail_for(item: MediaItem, timeout: float = 2.0) -> BufferedInputFile | None:
     """Return a preview for `item`, waiting at most `timeout` seconds.
 
@@ -167,7 +167,7 @@ async def _thumbnail_for(item: MediaItem, timeout: float = 2.0) -> BufferedInput
         return None
 
 
-def _remember_cache(source_url: str, mode: Mode, message: Message) -> None:
+def _remember_cache(source_url: str, mode: VideoQuality, message: Message) -> None:
     extracted = extract_file_id(message)
     if extracted is None:
         return
@@ -265,11 +265,11 @@ async def on_text(message: Message, bot: Bot) -> None:
 
     # Instant delivery if this URL (+ mode) was already downloaded before.
     cached = cache.get(url, mode)
-    if cached is not None:
+    if cached is not None and cached.kind != "video_note":
         bot_name = _bot_username or ((await bot.me()).username or "")
-        kb_cached = music_button_keyboard() if cached.kind == "video" else None
+        kb_cached = video_actions_keyboard() if cached.kind in {"video", "video_document"} else None
         try:
-            await send_cached_media(
+            sent = await send_cached_media(
                 bot,
                 chat_id=message.chat.id,
                 kind=cached.kind,
@@ -277,10 +277,18 @@ async def on_text(message: Message, bot: Bot) -> None:
                 caption=caption_for(bot_name),
                 reply_markup=kb_cached,
             )
-            return
         except TelegramBadRequest:
             log.info("stale cached file_id for %s (%s), re-downloading", url, mode)
             cache.delete(url, mode)
+        else:
+            # Older cache entries did not distinguish video documents.
+            if cached.kind == "document" and get_video_media(sent) is not None:
+                try:
+                    await sent.edit_reply_markup(reply_markup=video_actions_keyboard())
+                except TelegramBadRequest:
+                    log.info("could not add actions to cached video document", exc_info=True)
+                _remember_cache(url, mode, sent)
+            return
 
     existing = _active_tasks.get(user_id)
     if existing and not existing.done():
@@ -293,10 +301,6 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
 
     engines = engine_router.choose(url)
-    # Audio/circle only make sense for a single video/audio item.
-    if mode in {"audio", "circle"}:
-        engines = [engine_router.Engine.YTDLP]
-
     kb = cancel_keyboard(user_id)
     status = await message.answer("⏳ <b>Havola tayyorlanmoqda…</b>", reply_markup=kb)
     job_dir = settings.data_dir / f"{user_id}_{int(time.time())}"
@@ -326,11 +330,12 @@ async def _run(
     status: Message,
     url: str,
     job_dir: Path,
-    mode: Mode,
+    mode: VideoQuality,
     kb: InlineKeyboardMarkup,
     engines: list[engine_router.Engine],
 ) -> None:
     last_error: EngineError | None = None
+    authentication_error: ytdlp.YouTubeAuthenticationRequired | None = None
     for index, engine in enumerate(engines):
         try:
             if engine is engine_router.Engine.COBALT:
@@ -345,6 +350,8 @@ async def _run(
             return
         except EngineError as exc:
             last_error = exc
+            if isinstance(exc, ytdlp.YouTubeAuthenticationRequired):
+                authentication_error = exc
             if index + 1 < len(engines):
                 log.info("%s failed for %s: %s; trying next engine", engine.value, url, exc)
                 await _edit(
@@ -352,18 +359,15 @@ async def _run(
                     f"⚠️ {html.escape(str(exc))}\n<i>Boshqa usulda urinib ko‘riladi…</i>",
                     reply_markup=kb,
                 )
-                continue
-            raise
-
     if last_error is not None:
-        raise last_error
+        raise authentication_error or last_error
 
 
 async def _download_with_ytdlp(
     status: Message,
     url: str,
     job_dir: Path,
-    mode: Mode,
+    mode: VideoQuality,
     kb: InlineKeyboardMarkup,
 ) -> list[MediaItem]:
     meta: ytdlp.Job | None = None
@@ -422,7 +426,7 @@ async def _run_playlist(
     status: Message,
     url: str,
     job_dir: Path,
-    mode: Mode,
+    mode: VideoQuality,
     kb: InlineKeyboardMarkup,
 ) -> None:
     last_edit = 0.0
@@ -489,23 +493,13 @@ async def _deliver_items(
     status: Message,
     source_url: str,
     items: list[MediaItem],
-    mode: Mode,
+    mode: VideoQuality,
     kb: InlineKeyboardMarkup,
     *,
     delete_status: bool = True,
 ) -> None:
     if not items:
         raise EngineError("Yuklash tugadi, lekin fayl topilmadi.")
-
-    if mode == "circle" and len(items) == 1 and items[0].path.suffix.lower() in VIDEO_EXTS:
-        _discard_thumb_task(items[0])
-        await _deliver_circle(bot, status, source_url, items[0])
-        if delete_status:
-            try:
-                await status.delete()
-            except Exception:  # noqa: BLE001
-                pass
-        return
 
     prepared: list[MediaItem] = []
     skipped = 0
@@ -564,61 +558,29 @@ async def _deliver_items(
     if not prepared:
         raise EngineError(_oversize_hint())
 
-    thumbnail: BufferedInputFile | None = None
-    if len(prepared) == 1:
-        thumbnail = await _thumbnail_for(prepared[0])
-
     await _edit(status, "⬆️ <b>Telegramga yuborilmoqda…</b>", reply_markup=None)
-    bot_name = _bot_username
-    if not bot_name:
-        bot_name = (await bot.me()).username or ""
+    bot_name = _bot_username or ((await bot.me()).username or "")
+    caption = caption_for(bot_name)
 
     if len(prepared) == 1:
         item = prepared[0]
-        ext = item.path.suffix.lower()
-        video_kb = music_button_keyboard() if ext in TELEGRAM_VIDEO_EXTS else None
-        try:
-            sent = await send_media(
-                bot,
-                chat_id=status.chat.id,
-                path=item.path,
-                caption=caption_for(bot_name),
-                thumbnail=thumbnail,
-                duration=item.duration,
-                width=item.width,
-                height=item.height,
-                title=item.track or item.title,
-                performer=item.artist,
-                reply_markup=video_kb,
-            )
-        except TelegramBadRequest:
-            # Some thumbnails are rejected by Telegram even after size checks.
-            sent = await send_media(
-                bot,
-                chat_id=status.chat.id,
-                path=item.path,
-                caption=caption_for(bot_name),
-                duration=item.duration,
-                width=item.width,
-                height=item.height,
-                title=item.track or item.title,
-                performer=item.artist,
-                reply_markup=video_kb,
-            )
+        sent = await _send_item(bot, status.chat.id, item, caption)
         _remember_cache(source_url, mode, sent)
         if item.webpage_url and item.webpage_url != source_url:
             _remember_cache(item.webpage_url, mode, sent)
+    elif any(item.path.suffix.lower() in VIDEO_EXTS for item in prepared):
+        # Telegram media groups cannot include per-video inline keyboards.
+        for item in prepared:
+            sent = await _send_item(bot, status.chat.id, item, caption)
+            if item.webpage_url and item.webpage_url != source_url:
+                _remember_cache(item.webpage_url, mode, sent)
     else:
-        sent_messages = await send_gallery(
+        await send_gallery(
             bot,
             chat_id=status.chat.id,
             paths=[item.path for item in prepared],
-            caption=caption_for(bot_name),
+            caption=caption,
         )
-        if sent_messages:
-            # Cache the first item so a repeated link is instant; albums are
-            # still re-downloaded in full when they contain multiple files.
-            _remember_cache(source_url, mode, sent_messages[0])
 
     if skipped:
         await bot.send_message(
@@ -633,40 +595,108 @@ async def _deliver_items(
             pass
 
 
-async def _deliver_circle(
-    bot: Bot,
-    status: Message,
-    source_url: str,
-    item: MediaItem,
-) -> None:
-    from aiogram.types import FSInputFile as _FSInputFile  # noqa: PLC0415
-    from bot.prefs import CIRCLE_MAX_SECONDS, CIRCLE_SIZE  # noqa: PLC0415
+async def _send_item(bot: Bot, chat_id: int, item: MediaItem, caption: str) -> Message:
+    thumbnail = await _thumbnail_for(item)
+    markup = video_actions_keyboard() if item.path.suffix.lower() in VIDEO_EXTS else None
+    try:
+        return await send_media(
+            bot, chat_id, item.path, caption, thumbnail=thumbnail, duration=item.duration,
+            width=item.width, height=item.height, title=item.track or item.title,
+            performer=item.artist, reply_markup=markup,
+        )
+    except TelegramBadRequest:
+        if thumbnail is None:
+            raise
+        return await send_media(
+            bot, chat_id, item.path, caption, duration=item.duration,
+            width=item.width, height=item.height, title=item.track or item.title,
+            performer=item.artist, reply_markup=markup,
+        )
 
-    await _edit(status, "⭕ <b>Aylana videoga o'girilmoqda…</b>", reply_markup=None)
-    circle_path = await postprocess.convert_to_circle(
-        item.path,
-        duration=item.duration,
-        max_sec=CIRCLE_MAX_SECONDS,
-        size=CIRCLE_SIZE,
-    )
-    if circle_path is None:
-        raise EngineError("Aylana videoga o'girish muvaffaqiyatsiz bo'ldi.")
 
-    await _edit(status, "⬆️ <b>Aylana video yuborilmoqda…</b>", reply_markup=None)
-    duration_int = int(item.duration) if item.duration else None
-    sent_note = await bot.send_video_note(
-        chat_id=status.chat.id,
-        video_note=_FSInputFile(circle_path),
-        duration=duration_int,
-        length=CIRCLE_SIZE,
-        request_timeout=settings.upload_timeout,
-    )
-    if sent_note.video_note:
-        cache.put(source_url, "circle", "video_note", sent_note.video_note.file_id)
-        if item.webpage_url and item.webpage_url != source_url:
-            cache.put(item.webpage_url, "circle", "video_note", sent_note.video_note.file_id)
+async def fetch_video_for_action(
+    bot: Bot, video: Video | Document, work_dir: Path, *, fallback_mode: Literal["audio", "fast"],
+) -> Path:
+    path = work_dir / "input.mp4"
+    try:
+        await bot.download(video.file_id, destination=path, timeout=settings.upload_timeout)
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    except (FileNotFoundError, PermissionError, TelegramEntityTooLarge, TelegramBadRequest):
+        pass
 
-    bot_name = _bot_username
-    if not bot_name:
-        bot_name = (await bot.me()).username or ""
-    await bot.send_message(chat_id=status.chat.id, text=f"<code>@{bot_name}</code>")
+    source_url = cache.get_url_by_file_id(video.file_id)
+    if not source_url:
+        raise EngineError("Videoni o‘qib bo‘lmadi. Havolani qaytadan yuboring.")
+    path, _ = await ytdlp.download(source_url, work_dir / "source", mode=fallback_mode)
+    return path
+
+
+@router.callback_query(F.data == "dl:circle")
+async def cb_video_circle(call: CallbackQuery, bot: Bot) -> None:
+    message = call.message
+    if not isinstance(message, Message):
+        await call.answer("Video topilmadi.", show_alert=True)
+        return
+    video = get_video_media(message)
+    if video is None:
+        await call.answer("Video topilmadi.", show_alert=True)
+        return
+
+    key = (message.chat.id, video.file_unique_id)
+    if key in _active_circles:
+        await call.answer("⏳ Aylana video tayyorlanmoqda…")
+        return
+
+    _active_circles.add(key)
+    status: Message | None = None
+    cache_url = f"telegram-video:{video.file_unique_id}"
+    reply_to = ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
+    try:
+        await call.answer("⭕ Aylana video tayyorlanmoqda…")
+        cached = cache.get(cache_url, "circle")
+        if cached is not None and cached.kind == "video_note":
+            try:
+                await bot.send_video_note(
+                    chat_id=message.chat.id, video_note=cached.file_id, reply_parameters=reply_to,
+                )
+                return
+            except TelegramBadRequest:
+                cache.delete(cache_url, "circle")
+
+        status = await message.reply("⭕ <b>Aylana video tayyorlanmoqda…</b>")
+        if disk_error := _check_disk():
+            raise EngineError(disk_error)
+
+        async with get_semaphore():
+            with TemporaryDirectory(prefix="circle_", dir=settings.data_dir) as directory:
+                video_path = await fetch_video_for_action(bot, video, Path(directory), fallback_mode="fast")
+                circle_path = await postprocess.convert_to_circle(video_path)
+                if circle_path is None:
+                    raise EngineError("Aylana videoni tayyorlab bo‘lmadi.")
+
+                duration = await postprocess.probe_duration(circle_path)
+                await _edit(status, "⬆️ <b>Aylana video yuborilmoqda…</b>")
+                sent = await bot.send_video_note(
+                    chat_id=message.chat.id,
+                    video_note=FSInputFile(circle_path),
+                    duration=max(1, min(postprocess.CIRCLE_MAX_SEC, round(duration))) if duration else None,
+                    length=postprocess.CIRCLE_SIZE,
+                    reply_parameters=reply_to,
+                    request_timeout=settings.upload_timeout,
+                )
+        if sent.video_note:
+            cache.put(cache_url, "circle", "video_note", sent.video_note.file_id)
+        try:
+            await status.delete()
+        except TelegramBadRequest:
+            pass
+    except EngineError as exc:
+        if status is not None:
+            await _edit(status, f"❌ {html.escape(str(exc))}")
+    except Exception:  # noqa: BLE001
+        log.exception("circle conversion failed for message %s", message.message_id)
+        if status is not None:
+            await _edit(status, "❌ Aylana videoni yuborib bo‘lmadi. Qayta urinib ko‘ring.")
+    finally:
+        _active_circles.discard(key)

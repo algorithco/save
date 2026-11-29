@@ -8,23 +8,27 @@ import logging
 import shutil
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message, Video
 
 from bot.config import settings
-from bot.handlers.download import edit_status, get_semaphore
+from bot.handlers.download import edit_status, fetch_video_for_action, get_semaphore
 from core import cache
 from engines import postprocess, shazam, ytdlp
-from uploader import caption_for, extract_file_id, fetch_thumbnail, send_cached_media, send_media
+from engines.base import EngineError
+from uploader import (
+    caption_for, extract_file_id, fetch_thumbnail, get_video_media, send_cached_media, send_media,
+)
 
 log = logging.getLogger(__name__)
 router = Router()
 
 _bot_username: str = ""
 _active_users: set[int] = set()
-_active_buttons: set[str] = set()
+_active_buttons: set[tuple[int, str]] = set()
 
 
 def setup(concurrency: int, bot_username: str = "") -> None:
@@ -63,15 +67,20 @@ async def _download_official_audio(track: shazam.RecognizedTrack, out_dir: Path)
     though a dozen other uploads of the same track were playable.
     """
     base = f"{track.artist} - {track.title}".strip(" -")
-    last_exc: Exception | None = None
+    last_exc: ytdlp.DownloadError | None = None
+    authentication_error: ytdlp.YouTubeAuthenticationRequired | None = None
     for prefix, suffix in _AUDIO_SOURCES:
+        if prefix == "ytsearch" and authentication_error is not None:
+            continue
         query = f"{base} {suffix}".strip()
         try:
             return await ytdlp.search_and_download(query, out_dir, mode="audio", prefix=prefix)
         except ytdlp.DownloadError as exc:
             last_exc = exc
+            if isinstance(exc, ytdlp.YouTubeAuthenticationRequired):
+                authentication_error = exc
             log.info("%s search failed for %r: %s", prefix, query, exc)
-    raise last_exc or ytdlp.DownloadError("Qo‘shiqni yuklab bo‘lmadi.")
+    raise authentication_error or last_exc or ytdlp.DownloadError("Qo‘shiqni yuklab bo‘lmadi.")
 
 
 async def _recognize_and_send(
@@ -267,81 +276,57 @@ async def on_media_for_music(message: Message, bot: Bot) -> None:
 
 @router.callback_query(F.data == "dl:music")
 async def cb_video_music(call: CallbackQuery, bot: Bot) -> None:
-    """Handle 'Musiqani yuklash' button underneath a downloaded video."""
-    msg = call.message
-    if not isinstance(msg, Message):
-        await call.answer()
+    """Find the soundtrack of the video whose button was pressed."""
+    message = call.message
+    if not isinstance(message, Message):
+        await call.answer("Video topilmadi.", show_alert=True)
         return
-
-    if msg.video:
-        video_file_id = msg.video.file_id
-        duration: float | None = msg.video.duration
-    elif msg.document:
-        video_file_id = msg.document.file_id
-        duration = None
-    else:
+    video = get_video_media(message)
+    if video is None:
         await call.answer("Video topilmadi.", show_alert=True)
         return
 
-    bot_name = await _get_bot_name(bot)
-
-    # 1. Instant hit if this video's official song was already resolved before
-    linked = cache.get_music_for_video(video_file_id)
-    if linked is not None:
-        try:
-            await call.answer("🎵 Yuborilmoqda…")
-            await send_cached_media(
-                bot,
-                chat_id=msg.chat.id,
-                kind=linked.kind,
-                file_id=linked.file_id,
-                caption=caption_for(bot_name),
-            )
-            return
-        except TelegramBadRequest:
-            cache.delete_music_for_video(video_file_id)
-
-    if video_file_id in _active_buttons:
+    key = (message.chat.id, video.file_unique_id)
+    if key in _active_buttons:
         await call.answer("⏳ Musiqa allaqachon qidirilmoqda…")
         return
 
-    _active_buttons.add(video_file_id)
-    await call.answer("🔎 Musiqa aniqlanmoqda…")
-    status = await msg.reply("🔎 <b>Videodagi musiqa aniqlanmoqda…</b>")
-    work_dir = settings.data_dir / f"vshazam_{msg.chat.id}_{int(time.time())}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    media_path = work_dir / "video.mp4"
-
+    _active_buttons.add(key)
+    status: Message | None = None
     try:
-        async with get_semaphore():
+        await call.answer("🔎 Musiqa aniqlanmoqda…")
+        linked = cache.get_music_for_video(video.file_id)
+        if linked is not None:
             try:
-                await bot.download(video_file_id, destination=media_path, timeout=settings.upload_timeout)
-            except (FileNotFoundError, PermissionError, TelegramEntityTooLarge, TelegramBadRequest):
-                # Fallback if the local Bot API file isn't reachable (or the
-                # cloud API's 20 MB download cap was hit).
-                source_url = cache.get_url_by_file_id(video_file_id)
-                if not source_url:
-                    await edit_status(
-                        status,
-                        "❌ Videoni o‘qib bo‘lmadi. <code>sudo ./scripts/start_bot_api.sh</code> ni qayta ishga tushiring.",
-                    )
-                    return
-                media_path, _ = await ytdlp.download(source_url, work_dir / "src", mode="audio")
+                await send_cached_media(
+                    bot, chat_id=message.chat.id, kind=linked.kind, file_id=linked.file_id,
+                    caption=caption_for(await _get_bot_name(bot)),
+                )
+                return
+            except TelegramBadRequest:
+                cache.delete_music_for_video(video.file_id)
 
-            await _recognize_and_send(
-                bot,
-                status=status,
-                chat_id=msg.chat.id,
-                media_path=media_path,
-                duration=duration,
-                work_dir=work_dir,
-                video_file_id=video_file_id,
-            )
-    except ytdlp.DownloadError as exc:
-        await edit_status(status, f"❌ {html.escape(str(exc))}")
+        status = await message.reply("🔎 <b>Videodagi musiqa aniqlanmoqda…</b>")
+        duration = video.duration if isinstance(video, Video) else None
+        async with get_semaphore():
+            with TemporaryDirectory(prefix="vshazam_", dir=settings.data_dir) as directory:
+                work_dir = Path(directory)
+                media_path = await fetch_video_for_action(bot, video, work_dir, fallback_mode="audio")
+                await _recognize_and_send(
+                    bot,
+                    status=status,
+                    chat_id=message.chat.id,
+                    media_path=media_path,
+                    duration=duration,
+                    work_dir=work_dir,
+                    video_file_id=video.file_id,
+                )
+    except EngineError as exc:
+        if status is not None:
+            await edit_status(status, f"❌ {html.escape(str(exc))}")
     except Exception:  # noqa: BLE001
-        log.exception("video music button failed for %s", video_file_id)
-        await edit_status(status, "❌ Musiqani topishda xatolik yuz berdi.")
+        log.exception("video music button failed for message %s", message.message_id)
+        if status is not None:
+            await edit_status(status, "❌ Musiqani topishda xatolik yuz berdi.")
     finally:
-        _active_buttons.discard(video_file_id)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _active_buttons.discard(key)

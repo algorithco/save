@@ -1,4 +1,4 @@
-"""Per-user download mode preferences persisted to DATA_DIR/prefs.json."""
+"""Per-user video quality preferences persisted to DATA_DIR/prefs.json."""
 
 from __future__ import annotations
 
@@ -11,21 +11,15 @@ from bot.config import settings
 
 log = logging.getLogger(__name__)
 
-Mode = Literal["auto", "fast", "audio", "circle"]
+VideoQuality = Literal["auto", "fast"]
+Mode = VideoQuality | Literal["audio"]
 
-# Maximum Telegram video_note duration is 60 seconds
-CIRCLE_MAX_SECONDS: int = 60
-CIRCLE_SIZE: int = 384  # px — standard Telegram circle video diameter
-
-MODE_LABELS: dict[Mode, str] = {
-    "auto":   "🚀 Auto (Tez + Yuqori sifat)",
-    "fast":   "⚡ Tezkor (720p gacha)",
-    "audio":  "🎵 Faqat audio (M4A)",
-    "circle": f"⭕ Aylana video (max {CIRCLE_MAX_SECONDS}s)",
+MODE_LABELS: dict[VideoQuality, str] = {
+    "auto": "🚀 Auto (Tez + Yuqori sifat)",
+    "fast": "⚡ Tezkor (720p gacha)",
 }
 
-_MODES: set[str] = set(MODE_LABELS)
-_prefs: dict[int, Mode] = {}
+_prefs: dict[int, VideoQuality] = {}
 _loaded = False
 
 
@@ -45,7 +39,7 @@ def _load() -> None:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             for k, v in raw.items():
-                if str(k).isdigit() and v in _MODES:
+                if str(k).isdigit() and v in ("auto", "fast"):
                     _prefs[int(k)] = v
     except Exception:  # noqa: BLE001
         log.debug("could not load prefs.json", exc_info=True)
@@ -61,15 +55,15 @@ def _save() -> None:
         log.debug("could not save prefs.json", exc_info=True)
 
 
-def get_mode(user_id: int) -> Mode:
+def get_mode(user_id: int) -> VideoQuality:
     _load()
     return _prefs.get(user_id, "auto")
 
 
-def set_mode(user_id: int, mode: Mode) -> Mode:
+def set_mode(user_id: int, mode: str) -> VideoQuality:
     _load()
-    if mode not in _MODES:
-        mode = "auto"
+    if mode not in ("auto", "fast"):
+        return get_mode(user_id)
     _prefs[user_id] = mode
     _save()
     return mode

@@ -12,12 +12,14 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import (
     BufferedInputFile,
+    Document,
     FSInputFile,
     InlineKeyboardMarkup,
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
+    Video,
 )
 
 from bot.config import settings
@@ -210,6 +212,18 @@ async def send_media(
     )
 
 
+def get_video_media(message: Message) -> Video | Document | None:
+    if message.video is not None:
+        return message.video
+    document = message.document
+    if document is not None and (
+        (document.mime_type or "").startswith("video/")
+        or Path(document.file_name or "").suffix.lower() in VIDEO_EXTS
+    ):
+        return document
+    return None
+
+
 def extract_file_id(msg: Message) -> tuple[str, str] | None:
     """Extract `(kind, file_id)` from a sent Telegram message."""
     if msg.video:
@@ -219,7 +233,8 @@ def extract_file_id(msg: Message) -> tuple[str, str] | None:
     if msg.photo:
         return ("photo", msg.photo[-1].file_id)
     if msg.document:
-        return ("document", msg.document.file_id)
+        kind = "video_document" if get_video_media(msg) is not None else "document"
+        return (kind, msg.document.file_id)
     if msg.video_note:
         return ("video_note", msg.video_note.file_id)
     if msg.animation:

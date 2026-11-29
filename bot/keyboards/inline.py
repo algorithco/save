@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.prefs import MODE_LABELS, Mode
+from bot.prefs import MODE_LABELS, VideoQuality
 
 
 def start_keyboard() -> InlineKeyboardMarkup:
@@ -29,7 +29,7 @@ def back_home_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def settings_keyboard(current: Mode) -> InlineKeyboardMarkup:
+def settings_keyboard(current: VideoQuality) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for mode, label in MODE_LABELS.items():
         prefix = "✓ " if mode == current else ""
@@ -48,9 +48,12 @@ def cancel_keyboard(user_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def music_button_keyboard() -> InlineKeyboardMarkup:
+def video_actions_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🎵 Musiqani yuklash", callback_data="dl:music")]
+            [
+                InlineKeyboardButton(text="🎵 Musiqani topish", callback_data="dl:music"),
+                InlineKeyboardButton(text="⭕ Aylana video", callback_data="dl:circle"),
+            ],
         ]
     )

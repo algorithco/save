@@ -169,18 +169,22 @@ class EngineAndUiTests(unittest.TestCase):
                     set_mode(999, "fast")
                     self.assertEqual(get_mode(999), "fast")
         self.assertEqual(len(start_keyboard().inline_keyboard[0]), 2)
-        self.assertEqual(len(settings_keyboard("fast").inline_keyboard), 5)
+        self.assertEqual(len(settings_keyboard("fast").inline_keyboard), 3)
         self.assertEqual(cancel_keyboard(999).inline_keyboard[0][0].callback_data, "dl:cancel:999")
 
-    def test_format_for_circle_uses_fast_format(self) -> None:
-        from engines import ytdlp
-        self.assertEqual(ytdlp.format_for_mode("circle"), ytdlp.FAST_FORMAT)
-
-    def test_circle_mode_in_prefs_labels(self) -> None:
-        from bot.prefs import MODE_LABELS, CIRCLE_MAX_SECONDS, CIRCLE_SIZE
-        self.assertIn("circle", MODE_LABELS)
-        self.assertEqual(CIRCLE_MAX_SECONDS, 60)
-        self.assertEqual(CIRCLE_SIZE, 384)
+    def test_legacy_format_preferences_do_not_change_video_quality(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prefs.json"
+            path.write_text('{"1": "circle", "2": "audio", "3": "fast"}')
+            with (
+                patch("bot.prefs._prefs_file", return_value=path),
+                patch("bot.prefs._loaded", False),
+                patch("bot.prefs._prefs", {}),
+            ):
+                self.assertEqual(get_mode(1), "auto")
+                self.assertEqual(get_mode(2), "auto")
+                self.assertEqual(get_mode(3), "fast")
+                self.assertEqual(set_mode(3, "circle"), "fast")
 
     def test_extract_file_id_video_note(self) -> None:
         msg = MagicMock()

@@ -41,7 +41,7 @@ _TRACKING_PARAMS = frozenset({
 @dataclass(frozen=True)
 class CachedMedia:
     file_id: str
-    kind: str  # "video" | "audio" | "photo" | "document" | "video_note"
+    kind: str  # "video" | "audio" | "photo" | "document" | "video_document" | "video_note"
 
 
 def normalize_url(url: str) -> str:

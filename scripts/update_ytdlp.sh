@@ -6,5 +6,5 @@ set -eu
 BASE="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 PYTHON="${PYTHON:-$BASE/.venv/bin/python}"
 
-"$PYTHON" -m pip install --upgrade --no-cache-dir yt-dlp gallery-dl
+"$PYTHON" -m pip install --upgrade --no-cache-dir 'yt-dlp[default]' gallery-dl
 "$PYTHON" -m yt_dlp --version

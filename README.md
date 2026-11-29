@@ -16,8 +16,9 @@ official track.
 - **Playlist support** with a configurable item cap (`/playlist <url>`).
 - **Shazam recognition** from voice messages, video notes, videos, or the
   “🎵 Musiqani yuklash” button under a downloaded video.
-- **Modes**: auto (best quality), fast (≤720p), audio-only (M4A), and circle
-  video (Telegram video note, trimmed to 60 s).
+- **Video quality**: Auto or Fast (prefers up to 720p). Delivered videos have
+  buttons to find their soundtrack or send a separate Telegram video note
+  using the first 60 seconds.
 - **Live progress**, cancellation button, `file_id` cache for instant repeat
   links, and automatic compression/splitting under the upload cap.
 - **Local Bot API Server** support: uploads up to 2000 MB instead of 50 MB.
@@ -55,7 +56,7 @@ Run the tests with:
 | Command | Description |
 |---|---|
 | `/start` | Main menu |
-| `/settings` | Choose quality/format mode |
+| `/settings` | Choose video quality |
 | `/playlist <url>` | Download the first `PLAYLIST_LIMIT` items |
 | `/help` | Help |
 | `/stats` | Admin: uptime, active jobs, cache, disk |
