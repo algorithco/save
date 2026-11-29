@@ -129,20 +129,6 @@ class YtdlpCommandTests(unittest.TestCase):
         self.assertIn("ytsearch5:Artist - Title", cmd)
         self.assertIn("after_move:", " ".join(cmd))
 
-    def test_official_audio_falls_back_across_sources(self) -> None:
-        track = SimpleNamespace(artist="Artist", title="Title")
-        calls: list[str] = []
-
-        async def fake_search(query, out_dir, mode="audio", limit=5, prefix="ytsearch"):
-            calls.append(prefix)
-            if prefix != "scsearch":
-                raise ytdlp.DownloadError("Bu kontent yopiq yoki akkauntga kirishni talab qiladi.")
-            return Path("/tmp/found.m4a"), MagicMock()
-
-        with patch("bot.handlers.recognize.ytdlp.search_and_download", side_effect=fake_search):
-            path, _job = asyncio.run(recognize._download_official_audio(track, Path("/tmp")))
-        self.assertEqual(path, Path("/tmp/found.m4a"))
-        self.assertEqual(calls, ["ytsearch", "ytsearch", "scsearch"])
 
     def test_base_cmd_can_disable_aria2c(self) -> None:
         with patch("engines.ytdlp._aria2c_available", return_value=True):
@@ -198,17 +184,6 @@ class YtdlpCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(ytdlp.DownloadError, "mos audio topilmadi"):
                 asyncio.run(ytdlp.search_and_download("missing", Path(tmp), prefix="scsearch"))
 
-    def test_music_search_skips_blocked_youtube_and_preserves_challenge(self) -> None:
-        track = SimpleNamespace(artist="Artist", title="Title")
-        challenge = ytdlp.YouTubeAuthenticationRequired("YouTube sign-in required")
-        with patch.object(
-            ytdlp, "search_and_download",
-            side_effect=[challenge, ytdlp.DownloadError("No SoundCloud results")],
-        ) as search:
-            with self.assertRaises(ytdlp.YouTubeAuthenticationRequired) as ctx:
-                asyncio.run(recognize._download_official_audio(track, Path("/tmp")))
-        self.assertIs(ctx.exception, challenge)
-        self.assertEqual([call.kwargs["prefix"] for call in search.await_args_list], ["ytsearch", "scsearch"])
 
     def test_gallery_fallback_does_not_hide_youtube_challenge(self) -> None:
         challenge = ytdlp.YouTubeAuthenticationRequired("YouTube sign-in required")

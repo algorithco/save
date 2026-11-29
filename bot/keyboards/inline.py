@@ -57,3 +57,14 @@ def video_actions_keyboard() -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def music_choices_keyboard(menu_id: str, count: int, has_video: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if has_video:
+        rows.append([InlineKeyboardButton(text="🎞 Video", callback_data=f"music:{menu_id}:video")])
+    rows.append([
+        InlineKeyboardButton(text=str(index), callback_data=f"music:{menu_id}:{index}")
+        for index in range(1, count + 1)
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

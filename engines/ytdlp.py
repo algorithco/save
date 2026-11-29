@@ -58,6 +58,9 @@ SPEED_FLAGS = [
     "--throttled-rate", "200K",
 ]
 
+# Short audio files do not benefit from aria2's sixteen connection setup.
+AUDIO_SPEED_FLAGS = ["-4", "-N", "4", "--buffer-size", "1M", "--retries", "2", "--fragment-retries", "2"]
+
 # Prefer progressive HD MP4 first (skips separate audio download + ffmpeg merge
 # on TikTok/Instagram/X/Shorts), then fall back to separate H.264+M4A streams.
 FORMAT = (
@@ -396,8 +399,8 @@ def _download_cmd(
     use_aria2c: bool = True,
 ) -> list[str]:
     cmd = [
-        *_base_cmd(playlist=playlist, use_aria2c=use_aria2c, source=url),
-        *SPEED_FLAGS,
+        *_base_cmd(playlist=playlist, use_aria2c=use_aria2c and mode != "audio", source=url),
+        *(AUDIO_SPEED_FLAGS if mode == "audio" else SPEED_FLAGS),
         "-f", format_for_mode(mode),
         "--no-simulate",
         "--no-quiet",
@@ -587,8 +590,8 @@ def _search_cmd(
     the first one that actually downloads instead of failing the request.
     """
     cmd = [
-        *_base_cmd(playlist=True, source=prefix, match_filter="!is_live"),
-        *SPEED_FLAGS,
+        *_base_cmd(playlist=True, source=prefix, match_filter="!is_live", use_aria2c=mode != "audio"),
+        *(AUDIO_SPEED_FLAGS if mode == "audio" else SPEED_FLAGS),
         "-f", format_for_mode(mode),
         "--no-simulate",
         "--no-quiet",
@@ -609,6 +612,61 @@ def _search_cmd(
         f"{prefix}{limit}:{query}",
     ]
     return cmd
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    url: str
+    title: str
+    duration: int | None
+    uploader: str = ""
+
+
+async def search(query: str, limit: int = 12, prefix: str = "ytsearch") -> list[SearchResult]:
+    """List search metadata without downloading the audio or video."""
+    limit = max(1, min(25, limit))
+    results: list[SearchResult] = []
+    seen: set[str] = set()
+
+    async def on_line(line: str) -> None:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(entry, dict) or entry.get("is_live") or entry.get("live_status") == "is_live":
+            return
+        if entry.get("availability") in {"private", "premium_only", "subscriber_only", "needs_auth"}:
+            return
+        url = entry.get("webpage_url") or entry.get("url")
+        title = entry.get("title")
+        if not isinstance(url, str) or not isinstance(title, str) or not title.strip():
+            return
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname not in {"www.youtube.com", "youtube.com", "youtu.be", "soundcloud.com", "www.soundcloud.com"}:
+            return
+        if url in seen:
+            return
+        seen.add(url)
+        duration = entry.get("duration")
+        results.append(SearchResult(
+            url=url, title=title.strip(),
+            duration=round(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+            uploader=entry.get("uploader") or entry.get("channel") or "",
+        ))
+
+    cmd = [
+        *_base_cmd(playlist=True, source=prefix, use_aria2c=False),
+        "--flat-playlist", "--skip-download", "--dump-json", "--ignore-errors",
+        "--socket-timeout", "8", "--retries", "1", "--extractor-retries", "1",
+        "--playlist-end", str(limit), f"{prefix}{limit}:{query}",
+    ]
+    try:
+        returncode, stderr = await asyncio.wait_for(_run_ytdlp(cmd, on_line), timeout=15)
+    except asyncio.TimeoutError as exc:
+        raise DownloadError("Musiqa qidiruvi cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
+    if returncode and not results:
+        raise _download_error(stderr)
+    return results
 
 
 async def search_and_download(

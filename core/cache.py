@@ -7,6 +7,8 @@ Resending by `file_id` is instantaneous (no download, no ffmpeg, no upload).
 from __future__ import annotations
 
 import hashlib
+import json
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -104,6 +106,23 @@ _SCHEMA = (
         created_at    INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS music_menus (
+        menu_id       TEXT PRIMARY KEY,
+        chat_id       INTEGER NOT NULL,
+        source_file_id TEXT,
+        payload       TEXT NOT NULL,
+        created_at    INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS music_catalog (
+        track_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS music_menus_source ON music_menus(chat_id, source_file_id, created_at)",
 )
 
 
@@ -194,6 +213,53 @@ def delete_music_for_video(video_file_id: str) -> None:
         conn.execute("DELETE FROM video_music WHERE video_file_id = ?", (video_file_id,))
 
 
+def get_music_catalog(track_key: str) -> dict | None:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT payload FROM music_catalog WHERE track_key = ? AND created_at >= ?",
+            (track_key, int(time.time()) - 21600),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_music_catalog(track_key: str, payload: dict) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO music_catalog VALUES (?, ?, ?) "
+            "ON CONFLICT(track_key) DO UPDATE SET payload=excluded.payload, created_at=excluded.created_at",
+            (track_key, json.dumps(payload, ensure_ascii=False), int(time.time())),
+        )
+
+
+def save_music_menu(chat_id: int, payload: dict, source_file_id: str | None = None) -> str:
+    menu_id = secrets.token_hex(8)
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO music_menus VALUES (?, ?, ?, ?, ?)",
+            (menu_id, chat_id, source_file_id, json.dumps(payload, ensure_ascii=False), int(time.time())),
+        )
+    return menu_id
+
+
+def get_music_menu(menu_id: str, chat_id: int) -> dict | None:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT payload FROM music_menus WHERE menu_id = ? AND chat_id = ?",
+            (menu_id, chat_id),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def get_video_music_menu(source_file_id: str, chat_id: int) -> tuple[str, dict] | None:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT menu_id, payload FROM music_menus WHERE source_file_id = ? AND chat_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (source_file_id, chat_id),
+        ).fetchone()
+    return (row[0], json.loads(row[1])) if row else None
+
+
 def stats() -> dict[str, int]:
     """Return cache counters used by `/stats`."""
     with closing(_connect()) as conn:
@@ -216,4 +282,7 @@ def purge(older_than_days: int) -> int:
         removed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         cur = conn.execute("DELETE FROM video_music WHERE created_at < ?", (cutoff,))
         removed += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        cur = conn.execute("DELETE FROM music_menus WHERE created_at < ?", (cutoff,))
+        removed += max(0, cur.rowcount)
+        conn.execute("DELETE FROM music_catalog WHERE created_at < ?", (int(time.time()) - 21600,))
     return removed

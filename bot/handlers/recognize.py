@@ -7,20 +7,23 @@ import html
 import logging
 import shutil
 import time
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
-from aiogram.types import BufferedInputFile, CallbackQuery, Message, Video
+from aiogram.types import CallbackQuery, Message, Video
 
 from bot.config import settings
+from bot.keyboards.inline import music_choices_keyboard, video_actions_keyboard
 from bot.handlers.download import edit_status, fetch_video_for_action, get_semaphore
 from core import cache
-from engines import postprocess, shazam, ytdlp
+from engines import music, postprocess, shazam, ytdlp
 from engines.base import EngineError
 from uploader import (
-    caption_for, extract_file_id, fetch_thumbnail, get_video_media, send_cached_media, send_media,
+    caption_for, extract_file_id, get_video_media, send_cached_media, send_media,
 )
 
 log = logging.getLogger(__name__)
@@ -29,6 +32,8 @@ router = Router()
 _bot_username: str = ""
 _active_users: set[int] = set()
 _active_buttons: set[tuple[int, str]] = set()
+_active_choices: set[tuple[int, int]] = set()
+_download_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def setup(concurrency: int, bot_username: str = "") -> None:
@@ -38,11 +43,7 @@ def setup(concurrency: int, bot_username: str = "") -> None:
 
 
 def active_count() -> int:
-    return len(_active_users)
-
-
-def _bot_name_sync(bot: Bot) -> str:
-    return _bot_username
+    return len(_active_users) + len(_active_buttons) + len(_active_choices)
 
 
 async def _get_bot_name(bot: Bot) -> str:
@@ -51,36 +52,21 @@ async def _get_bot_name(bot: Bot) -> str:
     return (await bot.me()).username or ""
 
 
-# (search prefix, query suffix) tried in order; the first playable hit wins.
-_AUDIO_SOURCES = (
-    ("ytsearch", "official audio"),
-    ("ytsearch", ""),
-    ("scsearch", ""),
-)
+def _menu_text(payload: dict) -> str:
+    name = f"{payload['artist']} — {payload['title']}"
+    lines = [f"🎵 <b>{html.escape(name)}</b>", ""]
+    for index, item in enumerate(payload["variants"], start=1):
+        duration = item["duration"]
+        length = f"{duration // 60}:{duration % 60:02}" if duration is not None else "—"
+        lines.append(f"{index}. {html.escape(item['title'][:160])} <b>{length}</b>")
+    return "\n".join(lines)
 
 
-async def _download_official_audio(track: shazam.RecognizedTrack, out_dir: Path) -> tuple[Path, ytdlp.Job]:
-    """Find and download the full track, falling back across sources and hits.
-
-    A single `ytsearch1:` used to be enough, but the top hit for a song is often
-    private, region-locked or DRM-protected — that failed the whole request even
-    though a dozen other uploads of the same track were playable.
-    """
-    base = f"{track.artist} - {track.title}".strip(" -")
-    last_exc: ytdlp.DownloadError | None = None
-    authentication_error: ytdlp.YouTubeAuthenticationRequired | None = None
-    for prefix, suffix in _AUDIO_SOURCES:
-        if prefix == "ytsearch" and authentication_error is not None:
-            continue
-        query = f"{base} {suffix}".strip()
-        try:
-            return await ytdlp.search_and_download(query, out_dir, mode="audio", prefix=prefix)
-        except ytdlp.DownloadError as exc:
-            last_exc = exc
-            if isinstance(exc, ytdlp.YouTubeAuthenticationRequired):
-                authentication_error = exc
-            log.info("%s search failed for %r: %s", prefix, query, exc)
-    raise authentication_error or last_exc or ytdlp.DownloadError("Qo‘shiqni yuklab bo‘lmadi.")
+async def _show_menu(status: Message, menu_id: str, payload: dict) -> None:
+    await edit_status(
+        status, _menu_text(payload),
+        reply_markup=music_choices_keyboard(menu_id, len(payload["variants"]), payload["clip"] is not None),
+    )
 
 
 async def _recognize_and_send(
@@ -94,117 +80,18 @@ async def _recognize_and_send(
 ) -> None:
     track = await shazam.recognize_file(media_path, work_dir, duration=duration)
     if track is None:
-        await edit_status(
-            status,
-            "😔 Qo‘shiqni aniqlab bo‘lmadi. Aniqroq yoki shovqinsiz qismini yuborib ko‘ring.",
-        )
+        await edit_status(status, "😔 Qo‘shiqni aniqlab bo‘lmadi. Aniqroq yoki shovqinsiz qismini yuborib ko‘ring.")
         return
-
-    bot_name = await _get_bot_name(bot)
-    shazam_url_key = f"shazam:{track.shazam_key}"
-
-    # 1. Instant send if this recognized track was already downloaded before
-    cached = cache.get(shazam_url_key, "audio")
-    if cached is not None:
-        try:
-            await send_cached_media(
-                bot,
-                chat_id=chat_id,
-                kind=cached.kind,
-                file_id=cached.file_id,
-                caption=caption_for(bot_name),
-            )
-            if video_file_id:
-                cache.link_video_music(video_file_id, cached.kind, cached.file_id)
-            try:
-                await status.delete()
-            except Exception:  # noqa: BLE001
-                pass
-            return
-        except TelegramBadRequest:
-            cache.delete(shazam_url_key, "audio")
-
-    # 2. Download full official track
-    await edit_status(
-        status,
-        f"🎵 <b>{html.escape(track.display_name)}</b>\n"
-        f"⬇️ <i>Original audio yuklanmoqda…</i>",
-    )
-
-    cover_task: asyncio.Task[BufferedInputFile | None] | None = None
-    if track.cover_url:
-        cover_task = asyncio.create_task(fetch_thumbnail(track.cover_url))
-
-    try:
-        audio_path, audio_job = await _download_official_audio(track, work_dir / "track")
-    except ytdlp.DownloadError as exc:
-        if cover_task and not cover_task.done():
-            cover_task.cancel()
-        # Say *which* song was found: the user's own file was fine, only the
-        # fetch of the full track failed.
-        await edit_status(
-            status,
-            f"🎵 <b>{html.escape(track.display_name)}</b>\n"
-            f"❌ Original versiyani yuklab bo‘lmadi: {html.escape(str(exc))}",
-        )
-        return
-    except BaseException:
-        if cover_task and not cover_task.done():
-            cover_task.cancel()
-        raise
-
-    if audio_path.stat().st_size > settings.max_upload_bytes:
-        await edit_status(
-            status,
-            f"🎵 <b>{html.escape(track.display_name)}</b>\n"
-            f"🗜 <i>Hajm limitga moslashtirilmoqda…</i>",
-        )
-        audio_path = await postprocess.compress_audio_to_limit(
-            audio_path,
-            target_bytes=int(settings.max_upload_bytes * 0.92),
-            duration=audio_job.duration,
-        )
-
-    cover: BufferedInputFile | None = None
-    if cover_task is not None:
-        try:
-            cover = await asyncio.wait_for(cover_task, timeout=1.5)
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-            cover_task.cancel()
-
-    await edit_status(
-        status,
-        f"🎵 <b>{html.escape(track.display_name)}</b>\n"
-        f"⬆️ <i>Yuborilmoqda…</i>",
-    )
-
-    sent = await send_media(
-        bot,
-        chat_id=chat_id,
-        path=audio_path,
-        caption=caption_for(bot_name),
-        thumbnail=cover,
-        duration=audio_job.duration,
-        title=track.title,
-        performer=track.artist,
-    )
-
-    extracted = extract_file_id(sent)
-    if extracted is not None:
-        kind, file_id = extracted
-        cache.put(shazam_url_key, "audio", kind, file_id)
-        if video_file_id:
-            cache.link_video_music(video_file_id, kind, file_id)
-
-    try:
-        await status.delete()
-    except Exception:  # noqa: BLE001
-        pass
+    await edit_status(status, f"🎵 <b>{html.escape(track.display_name)}</b>\n🔎 Variantlar qidirilmoqda…")
+    choices = await music.find_choices(track)
+    payload = asdict(choices)
+    menu_id = cache.save_music_menu(chat_id, payload, video_file_id)
+    await _show_menu(status, menu_id, payload)
 
 
 @router.message(F.voice | F.video_note | F.video | (F.document & F.document.mime_type.startswith("video/")))
 async def on_media_for_music(message: Message, bot: Bot) -> None:
-    """Identify and send the full official song from a voice message, video note, or video."""
+    """Identify the song and display its available recordings."""
     user_id = message.from_user.id if message.from_user else 0
     if user_id in _active_users:
         await message.answer("⏳ Oldingi musiqani aniqlash tugashini kuting.")
@@ -295,16 +182,11 @@ async def cb_video_music(call: CallbackQuery, bot: Bot) -> None:
     status: Message | None = None
     try:
         await call.answer("🔎 Musiqa aniqlanmoqda…")
-        linked = cache.get_music_for_video(video.file_id)
-        if linked is not None:
-            try:
-                await send_cached_media(
-                    bot, chat_id=message.chat.id, kind=linked.kind, file_id=linked.file_id,
-                    caption=caption_for(await _get_bot_name(bot)),
-                )
-                return
-            except TelegramBadRequest:
-                cache.delete_music_for_video(video.file_id)
+        saved = cache.get_video_music_menu(video.file_id, message.chat.id)
+        if saved is not None:
+            status = await message.reply("🎵 <b>Musiqa variantlari</b>")
+            await _show_menu(status, *saved)
+            return
 
         status = await message.reply("🔎 <b>Videodagi musiqa aniqlanmoqda…</b>")
         duration = video.duration if isinstance(video, Video) else None
@@ -330,3 +212,93 @@ async def cb_video_music(call: CallbackQuery, bot: Bot) -> None:
             await edit_status(status, "❌ Musiqani topishda xatolik yuz berdi.")
     finally:
         _active_buttons.discard(key)
+
+
+@router.callback_query(F.data.startswith("music:"))
+async def cb_music_choice(call: CallbackQuery, bot: Bot) -> None:
+    message = call.message
+    if not isinstance(message, Message):
+        await call.answer("Musiqa menyusi topilmadi.", show_alert=True)
+        return
+    parts = (call.data or "").split(":")
+    if len(parts) != 3:
+        await call.answer("Tanlov topilmadi.", show_alert=True)
+        return
+    _, menu_id, choice = parts
+    payload = cache.get_music_menu(menu_id, message.chat.id)
+    if payload is None:
+        await call.answer("Menyu muddati tugagan. Musiqani qayta qidiring.", show_alert=True)
+        return
+    mode = "audio"
+    if choice == "video":
+        selected = payload["clip"]
+        mode = "auto"
+    elif choice.isdigit() and 1 <= int(choice) <= len(payload["variants"]):
+        selected = payload["variants"][int(choice) - 1]
+    else:
+        selected = None
+    if selected is None:
+        await call.answer("Bu variant topilmadi.", show_alert=True)
+        return
+    key = (message.chat.id, call.from_user.id)
+    if key in _active_choices:
+        await call.answer("⏳ Oldingi tanlov yuklanmoqda…")
+        return
+
+    _active_choices.add(key)
+    status: Message | None = None
+    try:
+        await call.answer("⬇️ Tanlangan variant yuklanmoqda…")
+        lock_key = cache.make_key(selected["url"], mode)
+        lock = _download_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            markup = video_actions_keyboard() if mode == "auto" else None
+            cached = cache.get(selected["url"], mode)
+            if cached is not None:
+                try:
+                    await send_cached_media(
+                        bot, message.chat.id, cached.kind, cached.file_id,
+                        caption_for(await _get_bot_name(bot)), reply_markup=markup,
+                    )
+                    return
+                except TelegramBadRequest:
+                    cache.delete(selected["url"], mode)
+            status = await message.reply(f"⬇️ <b>{html.escape(selected['title'][:160])}</b>")
+            async with get_semaphore():
+                with TemporaryDirectory(prefix="music_choice_", dir=settings.data_dir) as directory:
+                    path, job = await ytdlp.download(selected["url"], Path(directory), mode=mode)
+                    if path.stat().st_size > settings.max_upload_bytes:
+                        await edit_status(status, "🗜 <b>Hajm moslashtirilmoqda…</b>")
+                        if mode == "audio":
+                            path = await postprocess.compress_audio_to_limit(
+                                path, target_bytes=int(settings.max_upload_bytes * 0.92), duration=job.duration,
+                            )
+                        else:
+                            path = await postprocess.compress_to_limit(
+                                path, target_bytes=int(settings.max_upload_bytes * 0.92), duration=job.duration,
+                            )
+                    if path.stat().st_size > settings.max_upload_bytes:
+                        raise EngineError("Tanlangan fayl Telegram hajm limitidan katta.")
+                    sent = await send_media(
+                        bot, chat_id=message.chat.id, path=path,
+                        caption=caption_for(await _get_bot_name(bot)), duration=job.duration,
+                        title=selected["title"], performer=payload["artist"],
+                        width=job.width, height=job.height, reply_markup=markup,
+                    )
+                    extracted = extract_file_id(sent)
+                    if extracted is not None:
+                        kind, file_id = extracted
+                        cache.put(selected["url"], mode, kind, file_id)
+            try:
+                await status.delete()
+            except TelegramBadRequest:
+                pass
+    except (EngineError, RuntimeError) as exc:
+        if status is not None:
+            await edit_status(status, f"❌ {html.escape(str(exc))}")
+    except Exception:  # noqa: BLE001
+        log.exception("music choice download failed for message %s", message.message_id)
+        if status is not None:
+            await edit_status(status, "❌ Tanlangan variantni yuklab bo‘lmadi. Boshqasini tanlang.")
+    finally:
+        _active_choices.discard(key)

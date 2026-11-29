@@ -4,7 +4,7 @@ A Telegram bot that downloads media from almost any platform, fast.
 
 Send it a link → get the file back, with a live progress bar. Voice messages,
 video notes, and videos can also be searched with Shazam to find the full
-official track.
+track and choose from up to five recordings or its music video.
 
 ## Features
 
