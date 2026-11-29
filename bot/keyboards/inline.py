@@ -11,8 +11,8 @@ def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="⚙️ Sifat rejimi", callback_data="ui:settings"),
-                InlineKeyboardButton(text="📖 Qo‘llanma", callback_data="ui:help"),
+                InlineKeyboardButton(text="⚙️ Video sifati", callback_data="ui:settings"),
+                InlineKeyboardButton(text="📖 Yordam", callback_data="ui:help"),
             ],
         ]
     )
@@ -22,7 +22,7 @@ def back_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="⚙️ Sifat rejimi", callback_data="ui:settings"),
+                InlineKeyboardButton(text="⚙️ Video sifati", callback_data="ui:settings"),
                 InlineKeyboardButton(text="🏠 Bosh menyu", callback_data="ui:home"),
             ],
         ]

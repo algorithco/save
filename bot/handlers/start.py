@@ -14,17 +14,12 @@ from bot.prefs import MODE_LABELS, get_mode, set_mode
 router = Router()
 
 
-def _welcome_text(user_id: int) -> str:
-    mode_label = MODE_LABELS[get_mode(user_id)]
+def _welcome_text() -> str:
     return (
-        "<b>SaveBot</b> — video, audio va musiqa topuvchi tezkor bot.\n\n"
-        "🔎 <b>Qo‘shiq yoki ijrochi nomini yozing</b> — 5 tagacha variantni topib beraman.\n"
-        "📎 <b>Havola yuboring</b> — video, audio yoki rasm/albom yuklab beraman.\n"
-        "🎵 <b>Ovozli xabar, aylana video yoki video yuboring</b> — ichidagi musiqani topib, variantlarini ko‘rsataman.\n"
-        "📥 <b>/playlist</b> — playlistdan bir nechta elementni yuklab beraman.\n\n"
-        f"⚙️ <b>Video sifati:</b> {mode_label}\n"
-        f"📦 <b>Maksimal hajm:</b> {settings.max_upload_mb} MB\n\n"
-        "<i>Masalan:</i> <code>https://youtu.be/dQw4w9WgXcQ</code>"
+        "<b>🎧 SaveBot</b>\n\n"
+        "🔗 Havola yuboring — <b>videoni yuklayman</b>.\n"
+        "🔎 Qo‘shiq nomini yozing — <b>5 tagacha variant</b> topaman.\n"
+        "🎵 Video yoki ovoz yuboring — <b>musiqasini topaman</b>."
     )
 
 
@@ -66,8 +61,7 @@ def _settings_text(user_id: int) -> str:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    uid = message.from_user.id if message.from_user else 0
-    await message.answer(_welcome_text(uid), reply_markup=start_keyboard())
+    await message.answer(_welcome_text(), reply_markup=start_keyboard())
 
 
 @router.message(Command("help"))
@@ -84,9 +78,8 @@ async def cmd_settings(message: Message) -> None:
 
 @router.callback_query(F.data == "ui:home")
 async def cb_home(call: CallbackQuery) -> None:
-    uid = call.from_user.id
     if call.message:
-        await call.message.edit_text(_welcome_text(uid), reply_markup=start_keyboard())
+        await call.message.edit_text(_welcome_text(), reply_markup=start_keyboard())
     await call.answer()
 
 
