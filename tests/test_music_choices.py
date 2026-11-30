@@ -127,6 +127,7 @@ class MenuFlowTests(unittest.IsolatedAsyncioTestCase):
         status = MagicMock(spec=Message)
         status.delete = AsyncMock()
         message.reply = AsyncMock(return_value=status)
+        message.answer = message.reply
         bot = MagicMock()
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -159,6 +160,7 @@ class MenuFlowTests(unittest.IsolatedAsyncioTestCase):
         message.chat = SimpleNamespace(id=10)
         message.message_id = 20
         message.reply = AsyncMock(return_value=SimpleNamespace(delete=AsyncMock()))
+        message.answer = message.reply
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             audio = root / "track.m4a"

@@ -38,6 +38,12 @@ _TRACKING_PARAMS = frozenset({
     "is_from_webapp",
     "sender_device",
 })
+_bot_scope = ""
+
+
+def set_bot_scope(bot_id: int) -> None:
+    global _bot_scope
+    _bot_scope = str(bot_id)
 
 
 @dataclass(frozen=True)
@@ -62,9 +68,19 @@ def normalize_url(url: str) -> str:
         netloc = "www.youtube.com"
 
     path = parsed.path.rstrip("/") or "/"
-    drop_params = set(_TRACKING_PARAMS)
-    if netloc.endswith("youtube.com"):
+    social = any(netloc == domain or netloc.endswith("." + domain) for domain in (
+        "youtube.com", "tiktok.com", "instagram.com", "twitter.com", "x.com", "facebook.com",
+    ))
+    drop_params = set(_TRACKING_PARAMS) if social else {"fbclid", "gclid"}
+    if netloc == "www.youtube.com":
         drop_params.add("t")
+        video_id = None
+        if path.startswith(("/shorts/", "/embed/", "/live/")):
+            video_id = path.split("/")[2]
+        elif path == "/watch":
+            video_id = dict(parse_qsl(parsed.query)).get("v")
+        if video_id:
+            return "https://www.youtube.com/watch?" + urlencode({"v": video_id})
 
     query_items = [
         (k, v)
@@ -79,7 +95,8 @@ def normalize_url(url: str) -> str:
 
 def make_key(url: str, mode: str) -> str:
     norm = normalize_url(url)
-    return hashlib.sha256(f"{mode}:{norm}".encode("utf-8")).hexdigest()
+    prefix = f"{_bot_scope}:v2:" if _bot_scope else ""
+    return hashlib.sha256(f"{prefix}{mode}:{norm}".encode("utf-8")).hexdigest()
 
 
 def _db_path() -> Path:
@@ -123,6 +140,8 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS music_menus_source ON music_menus(chat_id, source_file_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS media_file_id ON media_cache(file_id)",
+    "CREATE TABLE IF NOT EXISTS recognition_cache (source_key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at INTEGER NOT NULL)",
 )
 
 
@@ -138,6 +157,10 @@ def get(url: str, mode: str) -> CachedMedia | None:
             "SELECT kind, file_id FROM media_cache WHERE cache_key = ?",
             (key,),
         ).fetchone()
+        if row is None and _bot_scope:
+            # Telegram verifies old IDs on resend before they are promoted into this bot's namespace.
+            legacy_key = hashlib.sha256(f"{mode}:{normalize_url(url)}".encode()).hexdigest()
+            row = conn.execute("SELECT kind, file_id FROM media_cache WHERE cache_key=?", (legacy_key,)).fetchone()
         if not row:
             return None
         conn.execute(
@@ -163,6 +186,9 @@ def put(url: str, mode: str, kind: str, file_id: str) -> None:
             """,
             (key, norm, mode, kind, file_id, int(time.time())),
         )
+        if _bot_scope:
+            legacy_key = hashlib.sha256(f"{mode}:{norm}".encode()).hexdigest()
+            conn.execute("DELETE FROM media_cache WHERE cache_key=?", (legacy_key,))
 
 
 def delete(url: str, mode: str) -> None:
@@ -170,6 +196,9 @@ def delete(url: str, mode: str) -> None:
     key = make_key(url, mode)
     with closing(_connect()) as conn, conn:
         conn.execute("DELETE FROM media_cache WHERE cache_key = ?", (key,))
+        if _bot_scope:
+            legacy_key = hashlib.sha256(f"{mode}:{normalize_url(url)}".encode()).hexdigest()
+            conn.execute("DELETE FROM media_cache WHERE cache_key=?", (legacy_key,))
 
 
 def get_url_by_file_id(file_id: str) -> str | None:
@@ -220,6 +249,23 @@ def get_music_catalog(track_key: str) -> dict | None:
             (track_key, int(time.time()) - 21600),
         ).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def get_recognition(source_key: str) -> dict | None:
+    key = hashlib.sha256(("recognition:v2:" + source_key).encode()).hexdigest()
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT payload FROM recognition_cache WHERE source_key=? AND expires_at>?",
+                           (key, int(time.time()))).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_recognition(source_key: str, track: dict | None) -> None:
+    key = hashlib.sha256(("recognition:v2:" + source_key).encode()).hexdigest()
+    expires = int(time.time()) + (30 * 86400 if track else 60)
+    with closing(_connect()) as conn, conn:
+        conn.execute("INSERT INTO recognition_cache VALUES (?, ?, ?) ON CONFLICT(source_key) "
+                     "DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at",
+                     (key, json.dumps({"track": track}), expires))
 
 
 def save_music_catalog(track_key: str, payload: dict) -> None:
@@ -285,4 +331,5 @@ def purge(older_than_days: int) -> int:
         cur = conn.execute("DELETE FROM music_menus WHERE created_at < ?", (cutoff,))
         removed += max(0, cur.rowcount)
         conn.execute("DELETE FROM music_catalog WHERE created_at < ?", (int(time.time()) - 21600,))
+        conn.execute("DELETE FROM recognition_cache WHERE expires_at < ?", (int(time.time()),))
     return removed

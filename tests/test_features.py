@@ -33,10 +33,10 @@ class RouterTests(unittest.TestCase):
         with patch("engines.router.settings", SimpleNamespace(cobalt_api_url=cobalt_url)):
             return engine_router.choose(url)
 
-    def test_youtube_uses_ytdlp_first(self) -> None:
+    def test_youtube_uses_ytdlp_without_unrelated_gallery_fallback(self) -> None:
         self.assertEqual(
             self._choose("https://www.youtube.com/watch?v=abc")[:2],
-            [Engine.YTDLP, Engine.GALLERY],
+            [Engine.YTDLP],
         )
 
     def test_instagram_post_uses_gallery_first(self) -> None:
@@ -228,6 +228,7 @@ class VideoActionTests(unittest.IsolatedAsyncioTestCase):
         status = MagicMock(spec=Message)
         status.delete = AsyncMock()
         message.reply = AsyncMock(return_value=status)
+        message.answer = message.reply
         return SimpleNamespace(message=message, answer=AsyncMock()), status
 
     async def test_fresh_and_cached_videos_have_both_actions(self) -> None:

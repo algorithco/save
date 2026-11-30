@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from enum import Enum
-from urllib.parse import urlparse
+import re
+from urllib.parse import parse_qs, urlparse
 
 from bot.config import settings
 
@@ -168,7 +169,7 @@ _PLAYLIST_HINTS = (
 
 def host_of(url: str) -> str:
     try:
-        return urlparse(url).netloc.lower()
+        return (urlparse(url).hostname or "").lower()
     except ValueError:
         return ""
 
@@ -192,6 +193,8 @@ def choose(url: str) -> list[Engine]:
     order: list[Engine] = []
     if settings.cobalt_api_url and host in COBALT_DOMAINS:
         order.append(Engine.COBALT)
+    if is_youtube(url):
+        return [*order, Engine.YTDLP]
     order.append(Engine.GALLERY if gallery_first else Engine.YTDLP)
     order.append(Engine.YTDLP if gallery_first else Engine.GALLERY)
 
@@ -205,11 +208,25 @@ def is_playlist_url(url: str) -> bool:
     host = host_of(url)
     parsed = urlparse(url)
     path = parsed.path.lower()
-    if "youtube.com" in host and path.startswith("/playlist"):
+    if is_youtube(url) and path == "/playlist":
         return True
-    if "soundcloud.com" in host and "/sets/" in path:
+    if (host == "soundcloud.com" or host.endswith(".soundcloud.com")) and "/sets/" in path:
         return True
-    return _has_hint(path, _PLAYLIST_HINTS) and "watch" not in path
+    return False
+
+
+def is_youtube(url: str) -> bool:
+    host = host_of(url)
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def mix_seed(url: str) -> str | None:
+    if not is_youtube(url):
+        return None
+    playlist = parse_qs(urlparse(url).query).get("list", [""])[0]
+    if re.fullmatch(r"RD[A-Za-z0-9_-]{11}", playlist):
+        return "https://www.youtube.com/watch?v=" + playlist[2:]
+    return None
 
 
 def is_direct_media(url: str) -> bool:

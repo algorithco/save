@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bot.config import settings
 from core import cache
+from engines.base import EngineError
 
 log = logging.getLogger(__name__)
 
@@ -17,9 +18,26 @@ log = logging.getLogger(__name__)
 #   123456789_1700000000
 #   shazam_123456789_1700000000
 #   vshazam_123456789_1700000000
-_JOB_DIR_RE = re.compile(r"^(?:shazam_|vshazam_)?\d+_\d+$")
+_JOB_DIR_RE = re.compile(r"^(?:(?:shazam_|vshazam_)?\d+_\d+(?:_[a-f0-9]+)?|(?:circle|music_choice|vshazam|job)_[A-Za-z0-9_-]+)$")
 
-PROTECTED_NAMES = frozenset({"bot-api", "cache.db", "users.db", "prefs.json", "bot.log"})
+PROTECTED_NAMES = frozenset({"bot-api", "cache.db", "users.db", "jobs.db", "prefs.json", "bot.log", "samples"})
+
+
+def check_job_size(directory: Path) -> None:
+    try:
+        ensure_disk_space()
+    except RuntimeError as exc:
+        raise EngineError("Diskda yetarli joy qolmadi. Keyinroq qayta urinib ko‘ring.", code="DISK_LOW") from exc
+    size = 0
+    for path in directory.rglob("*"):
+        try:
+            if path.is_file():
+                size += path.stat().st_size
+        except FileNotFoundError:
+            continue
+    # Allow a second copy while remuxing, but bound the complete temporary job.
+    if size > settings.max_download_mb * 2 * 1024 * 1024:
+        raise EngineError("Fayl yuklash limitidan katta. Qisqaroq video tanlang.", code="DOWNLOAD_TOO_LARGE")
 
 
 def human_size(num_bytes: float | int | None) -> str:
@@ -36,6 +54,8 @@ def human_size(num_bytes: float | int | None) -> str:
 def disk_free_bytes(path: Path | None = None) -> int:
     target = path or settings.data_dir
     try:
+        while not target.exists() and target != target.parent:
+            target = target.parent
         return shutil.disk_usage(target).free
     except OSError:
         return 0
@@ -74,6 +94,9 @@ def cleanup_stale_dirs(
         if entry.name in PROTECTED_NAMES or not entry.is_dir():
             continue
         if not _JOB_DIR_RE.match(entry.name):
+            continue
+        from core import jobs
+        if jobs.is_active_directory(entry):
             continue
         if _age_seconds(entry) < max_age:
             continue

@@ -41,9 +41,12 @@ def settings_keyboard(current: VideoQuality) -> InlineKeyboardMarkup:
 
 
 def cancel_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    from core.jobs import current
+    job = current()
+    data = f"dl:cancel:{user_id}" + (f":{job.id}" if job else "")
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✖️ Bekor qilish", callback_data=f"dl:cancel:{user_id}")]
+            [InlineKeyboardButton(text="✖️ Bekor qilish", callback_data=data)]
         ]
     )
 
@@ -67,4 +70,19 @@ def music_choices_keyboard(menu_id: str, count: int, has_video: bool) -> InlineK
         InlineKeyboardButton(text=str(index), callback_data=f"music:{menu_id}:{index}")
         for index in range(1, count + 1)
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def music_recovery_keyboard(menu_id: str | None = None) -> InlineKeyboardMarkup:
+    rows = []
+    if menu_id:
+        rows.append([InlineKeyboardButton(text="🔎 Boshqa variantlar", callback_data=f"musicalt:{menu_id}")])
+    rows.append([InlineKeyboardButton(text="✍️ Nom bilan qidirish", callback_data="ui:music-help")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def playlist_keyboard(token: str, has_seed: bool, limit: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=f"📥 {limit} tagacha yuklash", callback_data=f"playlist:{token}")]]
+    if has_seed:
+        rows.append([InlineKeyboardButton(text="🎵 Faqat shu trek", callback_data=f"seed:{token}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

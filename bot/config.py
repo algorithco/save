@@ -100,6 +100,14 @@ class Settings:
     aria2c: str
     deno: str
     log_level: str
+    download_concurrency: int = 2
+    processing_concurrency: int = 1
+    search_concurrency: int = 2
+    max_pending_jobs: int = 20
+    queue_wait_seconds: int = 180
+    recognition_timeout: int = 25
+    max_download_mb: int = 2500
+    ytdlp_youtube_proxy: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -136,7 +144,7 @@ class Settings:
             global_concurrency=max(1, _int("GLOBAL_CONCURRENCY", 4)),
             upload_timeout=max(30, _int("UPLOAD_TIMEOUT", default_timeout)),
             user_rate_limit=max(0.0, _float("USER_RATE_LIMIT", 0.7)),
-            playlist_limit=max(1, _int("PLAYLIST_LIMIT", 5)),
+            playlist_limit=min(50, max(1, _int("PLAYLIST_LIMIT", 50))),
             gallery_limit=max(1, min(50, _int("GALLERY_LIMIT", 10))),
             min_free_disk_mb=max(0, _int("MIN_FREE_DISK_MB", 500)),
             cleanup_ttl_hours=max(1, _int("CLEANUP_TTL_HOURS", 6)),
@@ -156,6 +164,14 @@ class Settings:
             aria2c=_tool("aria2c"),
             deno=_tool("deno"),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+            download_concurrency=max(1, _int("DOWNLOAD_CONCURRENCY", 2)),
+            processing_concurrency=max(1, _int("PROCESSING_CONCURRENCY", 1)),
+            search_concurrency=max(1, _int("SEARCH_CONCURRENCY", 2)),
+            max_pending_jobs=max(1, _int("MAX_PENDING_JOBS", 20)),
+            queue_wait_seconds=max(5, _int("QUEUE_WAIT_SECONDS", 180)),
+            recognition_timeout=max(5, _int("RECOGNITION_TIMEOUT", 25)),
+            max_download_mb=max(1, _int("MAX_DOWNLOAD_MB", 2500)),
+            ytdlp_youtube_proxy=os.getenv("YTDLP_YOUTUBE_PROXY", "").strip(),
         )
 
     @property

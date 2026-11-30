@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from bot.config import settings
+from core import jobs, limits, processes
 
 log = logging.getLogger(__name__)
 
@@ -26,13 +27,8 @@ _MP4_COPY_CODECS = {"h264", "hevc"}
 async def _probe(args: list[str]) -> str | None:
     cmd = [settings.ffprobe, "-v", "error", *args]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        if proc.returncode != 0:
+        code, stdout, _ = await processes.run(cmd, timeout=15)
+        if code != 0:
             return None
         val = stdout.decode(errors="replace").strip()
         return val or None
@@ -80,23 +76,25 @@ async def probe_dimensions(path: Path) -> tuple[int, int] | None:
 
 
 async def _run(cmd: list[str], timeout: int = ENCODE_TIMEOUT) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        raise RuntimeError("Processing took too long.")
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {stderr.decode(errors='replace')[:200]}")
+        async with jobs.manager().processing:
+            # One encoder on a 2-CPU server; cap codec/filter threads as well.
+            command = [*cmd[:1], "-threads", "2", "-filter_threads", "1", *cmd[1:-1], "-threads", "2", cmd[-1]]
+            code, _, stderr = await processes.run(command, timeout=timeout,
+                monitor=lambda: asyncio.to_thread(limits.check_job_size, Path(cmd[-1]).parent))
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError("Tayyorlash vaqti tugadi. Qisqaroq video tanlang.") from exc
+    if code != 0:
+        log.warning("ffmpeg failed: %.300s", stderr.decode(errors="replace"))
+        raise RuntimeError("Videoni tayyorlab bo‘lmadi. Boshqa format yoki qisqaroq video tanlang.")
     return stderr.decode(errors="replace")
+
+
+async def probe_audio(path: Path) -> bool:
+    return bool(await _probe([
+        "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ]))
 
 
 async def remux_to_mp4(src: Path) -> Path:
@@ -230,6 +228,7 @@ async def convert_to_circle(
     src: Path,
     max_sec: int = CIRCLE_MAX_SEC,
     size: int = CIRCLE_SIZE,
+    *, dest_dir: Path | None = None,
 ) -> Path | None:
     """Convert `src` to a square MP4 suitable for Telegram video_note (aylana video).
 
@@ -238,7 +237,7 @@ async def convert_to_circle(
     * Returns the output path, or None if conversion fails.
     """
     # Always cap the output because Telegram rejects longer video notes.
-    dst = src.with_name(f"{src.stem}.circle.mp4")
+    dst = (dest_dir or src.parent) / f"{src.stem}.circle.mp4"
     trim_flag = ["-t", str(max_sec)]
 
     # vf: crop to square from center, then scale to circle size, pixel format h264-compatible

@@ -23,6 +23,7 @@ from aiogram.types import (
 )
 
 from bot.config import settings
+from core import jobs
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +111,7 @@ async def _with_retry(call: Callable[[], Awaitable[Message]]) -> Message:
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+@jobs.limited("uploads")
 async def send_media(
     bot: Bot,
     chat_id: int,
@@ -369,11 +371,10 @@ async def send_gallery(
 
     for group in groups:
         try:
-            messages = await bot.send_media_group(
-                chat_id=chat_id,
-                media=group,
-                request_timeout=timeout,
-            )
+            async with jobs.manager().uploads:
+                messages = await bot.send_media_group(
+                    chat_id=chat_id, media=group, request_timeout=timeout,
+                )
             sent.extend(messages)
         except TelegramBadRequest:
             log.info("media group rejected; falling back to individual sends", exc_info=True)

@@ -50,7 +50,9 @@ def _save() -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {str(k): v for k, v in _prefs.items()}
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        temporary.replace(path)
     except Exception:  # noqa: BLE001
         log.debug("could not save prefs.json", exc_info=True)
 

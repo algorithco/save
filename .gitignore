@@ -1,5 +1,11 @@
 # secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*cookies*.txt
+.rollback*
 
 # virtualenv
 .venv/

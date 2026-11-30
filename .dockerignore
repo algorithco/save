@@ -9,6 +9,12 @@ bin
 libexec
 data
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*cookies*.txt
+.rollback*
 tests
 .vscode
 .idea
