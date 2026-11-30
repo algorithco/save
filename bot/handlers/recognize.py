@@ -1,55 +1,44 @@
-"""Recognize songs from voice messages, video notes, uploaded videos, or delivered videos."""
-
+"""Music recognition, stable choice menus, and explicit alternate-source recovery."""
 from __future__ import annotations
 
 import asyncio
 import html
 import logging
-import shutil
-import time
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
 from aiogram.types import CallbackQuery, Message, Video
 
 from bot.config import settings
-from bot.keyboards.inline import music_choices_keyboard, video_actions_keyboard
+from bot import ui
+from bot.keyboards.inline import cancel_keyboard, music_choices_keyboard, music_recovery_keyboard, video_actions_keyboard
 from bot.handlers.download import edit_status, fetch_video_for_action, get_semaphore
-from core import cache
+from core import cache, jobs, limits
 from engines import music, postprocess, shazam, ytdlp
 from engines.base import EngineError
-from uploader import (
-    caption_for, extract_file_id, get_video_media, send_cached_media, send_media,
-)
+from uploader import caption_for, extract_file_id, get_video_media, send_cached_media, send_media
 
 log = logging.getLogger(__name__)
 router = Router()
-
-_bot_username: str = ""
+_bot_username = ""
+# Kept as public compatibility hooks; the shared manager now owns admission/lifecycle.
 _active_users: set[int] = set()
-_active_buttons: set[tuple[int, str]] = set()
-_active_choices: set[tuple[int, int]] = set()
-_download_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def setup(concurrency: int, bot_username: str = "") -> None:
     global _bot_username
-    _ = concurrency
     _bot_username = bot_username
 
 
 def active_count() -> int:
-    return len(_active_users) + len(_active_buttons) + len(_active_choices)
+    return sum(job.kind.startswith("music") for job in jobs.manager().active.values())
 
 
 async def _get_bot_name(bot: Bot) -> str:
-    if _bot_username:
-        return _bot_username
-    return (await bot.me()).username or ""
+    return _bot_username or (await bot.me()).username or ""
 
 
 def _menu_text(payload: dict) -> str:
@@ -58,34 +47,48 @@ def _menu_text(payload: dict) -> str:
     for index, item in enumerate(payload["variants"], start=1):
         duration = item["duration"]
         length = f"{duration // 60}:{duration % 60:02}" if duration is not None else "—"
-        lines.append(f"{index}. {html.escape(item['title'][:160])} <b>{length}</b>")
+        lines.append(f"{index}. {html.escape(item['title'][:95])} <b>{length}</b> · {music.version_label(item['title'])}")
     return "\n".join(lines)
 
 
 async def _show_menu(status: Message, menu_id: str, payload: dict) -> None:
-    await edit_status(
-        status, _menu_text(payload),
-        reply_markup=music_choices_keyboard(menu_id, len(payload["variants"]), payload["clip"] is not None),
-    )
+    keyboard = music_choices_keyboard(menu_id, len(payload["variants"]), payload["clip"] is not None)
+    keyboard.inline_keyboard.extend(music_recovery_keyboard(menu_id).inline_keyboard[:1])
+    await edit_status(status, _menu_text(payload), reply_markup=keyboard, progress=False)
 
 
 async def _recognize_and_send(
-    bot: Bot,
-    status: Message,
-    chat_id: int,
-    media_path: Path,
-    duration: float | None,
-    work_dir: Path,
-    video_file_id: str | None = None,
+    bot: Bot, status: Message, chat_id: int, media_path: Path | None, duration: float | None,
+    work_dir: Path, video_file_id: str | None = None, *, recognition_key: str | None = None,
 ) -> None:
-    track = await shazam.recognize_file(media_path, work_dir, duration=duration)
+    async def identify():
+        saved = await asyncio.to_thread(cache.get_recognition, recognition_key) if recognition_key else None
+        if saved is not None:
+            jobs.stage("recognition_cache")
+            return shazam.RecognizedTrack(**saved["track"]) if saved["track"] else None
+        if media_path is None:
+            raise EngineError("Fayl topilmadi. Videoni qayta yuboring.", code="MEDIA_UNAVAILABLE")
+        result = await shazam.recognize_file(media_path, work_dir, duration=duration)
+        if recognition_key:
+            await asyncio.to_thread(cache.save_recognition, recognition_key, asdict(result) if result else None)
+        return result
+    if recognition_key:
+        async with jobs.shared("recognition:" + recognition_key):
+            track = await identify()
+    else:
+        track = await identify()
     if track is None:
-        await edit_status(status, "😔 Qo‘shiqni aniqlab bo‘lmadi. Aniqroq yoki shovqinsiz qismini yuborib ko‘ring.")
+        jobs.failed("RECOGNITION_NO_MATCH")
+        log.info("recognition outcome=no_match")
+        await edit_status(status,
+            "Musiqa topilmadi.", reply_markup=music_recovery_keyboard(), progress=False)
         return
-    await edit_status(status, f"🎵 <b>{html.escape(track.display_name)}</b>\n🔎 Variantlar qidirilmoqda…")
+    await edit_status(status, f"🎵 <b>{html.escape(track.display_name)}</b>\n🔎 Variantlar qidirilmoqda…",
+                      reply_markup=cancel_keyboard(jobs.current().user_id if jobs.current() else 0))
+    jobs.stage("music_search")
     choices = await music.find_choices(track)
-    payload = asdict(choices)
-    menu_id = cache.save_music_menu(chat_id, payload, video_file_id)
+    payload = {**asdict(choices), "version": 2}
+    menu_id = await asyncio.to_thread(cache.save_music_menu, chat_id, payload, video_file_id)
     await _show_menu(status, menu_id, payload)
 
 
@@ -95,157 +98,148 @@ def is_music_text(message: Message) -> bool:
 
 
 @router.message(is_music_text)
+@jobs.managed("music_search")
 async def on_music_text(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    if user_id in _active_users:
-        await message.answer("⏳ Oldingi qidiruv tugashini kuting.")
-        return
-    _active_users.add(user_id)
-    status: Message | None = None
+    status = None
     try:
-        status = await message.answer("🔎 <b>Musiqa qidirilmoqda…</b>")
-        async with get_semaphore():
-            choices = await music.find_by_name(message.text or "")
-        payload = asdict(choices)
-        menu_id = cache.save_music_menu(message.chat.id, payload)
+        status = await ui.pending(message, message.from_user.id if message.from_user else 0)
+        choices = await music.find_by_name(message.text or "")
+        payload = {**asdict(choices), "version": 2}
+        menu_id = await asyncio.to_thread(cache.save_music_menu, message.chat.id, payload)
         await _show_menu(status, menu_id, payload)
     except EngineError as exc:
+        await _error(status, exc)
+    except Exception:
+        jobs.failed("MUSIC_SEARCH_FAILED")
+        log.exception("music title search failed")
         if status is not None:
-            await edit_status(status, f"❌ {html.escape(str(exc))}")
-    except Exception:  # noqa: BLE001
-        log.exception("music title search failed for chat %s", message.chat.id)
-        if status is not None:
-            await edit_status(status, "❌ Qidiruv bajarilmadi. Qo‘shiq yoki ijrochi nomini qayta yozing.")
-    finally:
-        _active_users.discard(user_id)
+            await edit_status(status, "Topilmadi.",
+                              reply_markup=music_recovery_keyboard(), progress=False)
 
 
-@router.message(F.voice | F.video_note | F.video | (F.document & F.document.mime_type.startswith("video/")))
+async def _error(status: Message | None, exc: EngineError, menu_id: str | None = None) -> None:
+    jobs.failed(exc)
+    log.info("music job failed code=%s", exc.code)
+    if status is not None:
+        await edit_status(status, ui.error_text(exc.code), reply_markup=None if menu_id else music_recovery_keyboard(), progress=False)
+
+
+@router.message(F.voice | F.video_note | F.video | F.audio |
+                (F.document & (F.document.mime_type.startswith("video/") | F.document.mime_type.startswith("audio/"))))
+@jobs.managed("music_recognition")
 async def on_media_for_music(message: Message, bot: Bot) -> None:
-    """Identify the song and display its available recordings."""
-    user_id = message.from_user.id if message.from_user else 0
-    if user_id in _active_users:
-        await message.answer("⏳ Oldingi musiqani aniqlash tugashini kuting.")
+    media = message.voice or message.video_note or message.video or message.audio or message.document
+    if media is None:
         return
-
-    if message.voice:
-        file_id = message.voice.file_id
-        ext = ".ogg"
-        duration: float | None = message.voice.duration
-    elif message.video_note:
-        file_id = message.video_note.file_id
-        ext = ".mp4"
-        duration = message.video_note.duration
-    elif message.video:
-        file_id = message.video.file_id
-        ext = ".mp4"
-        duration = message.video.duration
-    elif message.document:
-        file_id = message.document.file_id
-        ext = Path(message.document.file_name or "video.mp4").suffix or ".mp4"
-        duration = None
-    else:
-        return
-
-    _active_users.add(user_id)
-    status = await message.reply("🔎 <b>Musiqa aniqlanmoqda…</b>")
-    work_dir = settings.data_dir / f"shazam_{user_id}_{int(time.time())}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    media_path = work_dir / f"input{ext}"
-
+    status = None
     try:
-        async with get_semaphore():
-            try:
-                await bot.download(file_id, destination=media_path, timeout=settings.upload_timeout)
-            except (FileNotFoundError, PermissionError):
-                await edit_status(
-                    status,
-                    "❌ Local Bot API papkasi ulanmagan.\n"
-                    "Serverda <code>sudo ./scripts/start_bot_api.sh</code> ni qayta ishga tushiring.",
-                )
-                return
-            except TelegramEntityTooLarge:
-                await edit_status(
-                    status,
-                    "❌ Fayl 20 MB dan katta. Katta fayllar uchun Local Bot API Server kerak.",
-                )
-                return
-            except TelegramBadRequest as exc:
-                await edit_status(status, f"❌ Faylni olishda xatolik: {html.escape(str(exc))}")
-                return
-
-            await _recognize_and_send(
-                bot,
-                status=status,
-                chat_id=message.chat.id,
-                media_path=media_path,
-                duration=duration,
-                work_dir=work_dir,
-            )
-    except ytdlp.DownloadError as exc:
-        await edit_status(status, f"❌ {html.escape(str(exc))}")
-    except Exception:  # noqa: BLE001
-        log.exception("music recognition failed for user %s", user_id)
-        await edit_status(status, "❌ Musiqani topishda xatolik yuz berdi. Qayta urinib ko‘ring.")
-    finally:
-        _active_users.discard(user_id)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        user_id = message.from_user.id if message.from_user else 0
+        status = await ui.pending(message, user_id)
+        duration = getattr(media, "duration", None)
+        recognition_key = media.file_unique_id
+        saved = await asyncio.to_thread(cache.get_recognition, recognition_key)
+        limits.ensure_disk_space()
+        with TemporaryDirectory(prefix="vshazam_", dir=settings.data_dir) as directory:
+            work_dir = Path(directory)
+            jobs.protect(work_dir)
+            media_path = None
+            if saved is None:
+                from core.transfers import download_telegram, local_file
+                async with get_semaphore():
+                    media_path = await local_file(bot, media.file_id)
+                    if media_path is None:
+                        media_path = work_dir / "input.media"
+                        await download_telegram(bot, media.file_id, media_path, getattr(media, "file_size", None))
+            await _recognize_and_send(bot, status, message.chat.id, media_path, duration, work_dir,
+                                      recognition_key=recognition_key)
+    except TelegramEntityTooLarge:
+        await _error(status, EngineError("Bu faylni olish uchun hajmi kichikroq nusxasini yuboring.", code="MEDIA_TOO_LARGE"))
+    except (FileNotFoundError, PermissionError):
+        log.exception("telegram media storage is unavailable")
+        await _error(status, EngineError("Faylni hozir o‘qib bo‘lmadi. Keyinroq qayta urinib ko‘ring.", code="MEDIA_UNAVAILABLE"))
+    except EngineError as exc:
+        await _error(status, exc)
+    except Exception:
+        jobs.failed("RECOGNITION_FAILED")
+        log.exception("music recognition failed")
+        if status is not None:
+            await edit_status(status, "Musiqani aniqlab bo‘lmadi.",
+                              reply_markup=music_recovery_keyboard(), progress=False)
 
 
 @router.callback_query(F.data == "dl:music")
+@jobs.managed("music_recognition")
 async def cb_video_music(call: CallbackQuery, bot: Bot) -> None:
-    """Find the soundtrack of the video whose button was pressed."""
     message = call.message
-    if not isinstance(message, Message):
+    if not isinstance(message, Message) or (video := get_video_media(message)) is None:
         await call.answer("Video topilmadi.", show_alert=True)
         return
-    video = get_video_media(message)
-    if video is None:
-        await call.answer("Video topilmadi.", show_alert=True)
-        return
-
-    key = (message.chat.id, video.file_unique_id)
-    if key in _active_buttons:
-        await call.answer("⏳ Musiqa allaqachon qidirilmoqda…")
-        return
-
-    _active_buttons.add(key)
-    status: Message | None = None
+    status = None
     try:
-        await call.answer("🔎 Musiqa aniqlanmoqda…")
-        saved = cache.get_video_music_menu(video.file_id, message.chat.id)
-        if saved is not None:
-            status = await message.reply("🎵 <b>Musiqa variantlari</b>")
-            await _show_menu(status, *saved)
+        await call.answer()
+        saved_menu = await asyncio.to_thread(cache.get_video_music_menu, video.file_id, message.chat.id)
+        if saved_menu is not None and saved_menu[1].get("version") == 2:
+            status = await ui.pending(message, call.from_user.id if getattr(call, "from_user", None) else 0)
+            await _show_menu(status, *saved_menu)
             return
-
-        status = await message.reply("🔎 <b>Videodagi musiqa aniqlanmoqda…</b>")
+        status = await ui.pending(message, call.from_user.id if getattr(call, "from_user", None) else 0)
         duration = video.duration if isinstance(video, Video) else None
-        async with get_semaphore():
-            with TemporaryDirectory(prefix="vshazam_", dir=settings.data_dir) as directory:
-                work_dir = Path(directory)
-                media_path = await fetch_video_for_action(bot, video, work_dir, fallback_mode="audio")
-                await _recognize_and_send(
-                    bot,
-                    status=status,
-                    chat_id=message.chat.id,
-                    media_path=media_path,
-                    duration=duration,
-                    work_dir=work_dir,
-                    video_file_id=video.file_id,
-                )
+        recognition_key = video.file_unique_id
+        saved = await asyncio.to_thread(cache.get_recognition, recognition_key)
+        limits.ensure_disk_space()
+        with TemporaryDirectory(prefix="vshazam_", dir=settings.data_dir) as directory:
+            work_dir = Path(directory)
+            jobs.protect(work_dir)
+            async with get_semaphore():
+                media_path = None if saved is not None else await fetch_video_for_action(bot, video, work_dir, fallback_mode="audio")
+            await _recognize_and_send(bot, status, message.chat.id, media_path, duration, work_dir,
+                                      video_file_id=video.file_id, recognition_key=recognition_key)
     except EngineError as exc:
+        await _error(status, exc)
+    except Exception:
+        jobs.failed("RECOGNITION_FAILED")
+        log.exception("video music action failed")
         if status is not None:
-            await edit_status(status, f"❌ {html.escape(str(exc))}")
-    except Exception:  # noqa: BLE001
-        log.exception("video music button failed for message %s", message.message_id)
-        if status is not None:
-            await edit_status(status, "❌ Musiqani topishda xatolik yuz berdi.")
-    finally:
-        _active_buttons.discard(key)
+            await edit_status(status, "Musiqani aniqlab bo‘lmadi.",
+                              reply_markup=music_recovery_keyboard(), progress=False)
+
+
+@router.callback_query(F.data.startswith("musicalt:"))
+@jobs.managed("music_alternatives")
+async def cb_music_alternatives(call: CallbackQuery) -> None:
+    if not isinstance(call.message, Message):
+        await call.answer("Menyu topilmadi.", show_alert=True)
+        return
+    token = (call.data or "").split(":", 1)[-1]
+    payload = await asyncio.to_thread(cache.get_music_menu, token, call.message.chat.id)
+    if not payload or "variants" not in payload:
+        await call.answer("Menyu muddati tugagan. Qo‘shiq nomini yozib qidiring.", show_alert=True)
+        return
+    await call.answer()
+    status = await ui.pending(call.message, call.from_user.id)
+    try:
+        choices = await music.find_alternatives(payload["artist"], payload["title"])
+        new_payload = {**asdict(choices), "version": 2}
+        menu_id = await asyncio.to_thread(cache.save_music_menu, call.message.chat.id, new_payload)
+        await _show_menu(status, menu_id, new_payload)
+    except EngineError as exc:
+        await _error(status, exc)
+    except Exception:
+        jobs.failed("MUSIC_SEARCH_FAILED")
+        log.exception("alternate music search failed")
+        await edit_status(status, "Topilmadi.",
+                          reply_markup=music_recovery_keyboard(), progress=False)
+
+
+@router.callback_query(F.data == "ui:music-help")
+async def cb_music_help(call: CallbackQuery) -> None:
+    await call.answer()
+    if isinstance(call.message, Message):
+        await call.message.answer("Qo‘shiq yoki ijrochi nomini yuboring.")
 
 
 @router.callback_query(F.data.startswith("music:"))
+@jobs.managed("music_download")
 async def cb_music_choice(call: CallbackQuery, bot: Bot) -> None:
     message = call.message
     if not isinstance(message, Message):
@@ -256,8 +250,8 @@ async def cb_music_choice(call: CallbackQuery, bot: Bot) -> None:
         await call.answer("Tanlov topilmadi.", show_alert=True)
         return
     _, menu_id, choice = parts
-    payload = cache.get_music_menu(menu_id, message.chat.id)
-    if payload is None:
+    payload = await asyncio.to_thread(cache.get_music_menu, menu_id, message.chat.id)
+    if payload is None or "variants" not in payload:
         await call.answer("Menyu muddati tugagan. Musiqani qayta qidiring.", show_alert=True)
         return
     mode = "audio"
@@ -271,65 +265,54 @@ async def cb_music_choice(call: CallbackQuery, bot: Bot) -> None:
     if selected is None:
         await call.answer("Bu variant topilmadi.", show_alert=True)
         return
-    key = (message.chat.id, call.from_user.id)
-    if key in _active_choices:
-        await call.answer("⏳ Oldingi tanlov yuklanmoqda…")
-        return
-
-    _active_choices.add(key)
-    status: Message | None = None
+    status = None
     try:
-        await call.answer("⬇️ Tanlangan variant yuklanmoqda…")
-        lock_key = cache.make_key(selected["url"], mode)
-        lock = _download_locks.setdefault(lock_key, asyncio.Lock())
-        async with lock:
-            markup = video_actions_keyboard() if mode == "auto" else None
-            cached = cache.get(selected["url"], mode)
+        await call.answer()
+        markup = video_actions_keyboard() if mode == "auto" else None
+        async with jobs.shared(cache.make_key(selected["url"], mode)):
+            cached = await asyncio.to_thread(cache.get, selected["url"], mode)
             if cached is not None:
                 try:
-                    await send_cached_media(
-                        bot, message.chat.id, cached.kind, cached.file_id,
-                        caption_for(await _get_bot_name(bot)), reply_markup=markup,
-                    )
+                    jobs.stage("cached_upload")
+                    await send_cached_media(bot, message.chat.id, cached.kind, cached.file_id,
+                                            caption_for(await _get_bot_name(bot)), reply_markup=markup)
+                    await asyncio.to_thread(cache.put, selected["url"], mode, cached.kind, cached.file_id)
                     return
                 except TelegramBadRequest:
-                    cache.delete(selected["url"], mode)
-            status = await message.reply(f"⬇️ <b>{html.escape(selected['title'][:160])}</b>")
-            async with get_semaphore():
-                with TemporaryDirectory(prefix="music_choice_", dir=settings.data_dir) as directory:
-                    path, job = await ytdlp.download(selected["url"], Path(directory), mode=mode)
-                    if path.stat().st_size > settings.max_upload_bytes:
-                        await edit_status(status, "🗜 <b>Hajm moslashtirilmoqda…</b>")
-                        if mode == "audio":
-                            path = await postprocess.compress_audio_to_limit(
-                                path, target_bytes=int(settings.max_upload_bytes * 0.92), duration=job.duration,
-                            )
-                        else:
-                            path = await postprocess.compress_to_limit(
-                                path, target_bytes=int(settings.max_upload_bytes * 0.92), duration=job.duration,
-                            )
-                    if path.stat().st_size > settings.max_upload_bytes:
-                        raise EngineError("Tanlangan fayl Telegram hajm limitidan katta.")
-                    sent = await send_media(
-                        bot, chat_id=message.chat.id, path=path,
-                        caption=caption_for(await _get_bot_name(bot)), duration=job.duration,
-                        title=selected["title"], performer=payload["artist"],
-                        width=job.width, height=job.height, reply_markup=markup,
-                    )
-                    extracted = extract_file_id(sent)
-                    if extracted is not None:
-                        kind, file_id = extracted
-                        cache.put(selected["url"], mode, kind, file_id)
+                    await asyncio.to_thread(cache.delete, selected["url"], mode)
+            status = await ui.pending(message, call.from_user.id)
+            limits.ensure_disk_space()
+            with TemporaryDirectory(prefix="music_choice_", dir=settings.data_dir) as directory:
+                work_dir = Path(directory)
+                jobs.protect(work_dir)
+                async with get_semaphore():
+                    path, job = await ytdlp.download(selected["url"], work_dir, mode=mode)
+                if path.stat().st_size > settings.max_upload_bytes:
+                    await edit_status(status, "🗜 <b>Hajm moslashtirilmoqda…</b>", reply_markup=cancel_keyboard(call.from_user.id))
+                    compress = postprocess.compress_audio_to_limit if mode == "audio" else postprocess.compress_to_limit
+                    path = await compress(path, target_bytes=int(settings.max_upload_bytes * 0.92), duration=job.duration)
+                if path.stat().st_size > settings.max_upload_bytes:
+                    raise EngineError("Tanlangan fayl hajm limitidan katta.", code="MEDIA_TOO_LARGE")
+                jobs.stage("upload")
+                sent = await send_media(bot, chat_id=message.chat.id, path=path,
+                    caption=caption_for(await _get_bot_name(bot)), duration=job.duration,
+                    title=selected["title"], performer=payload["artist"], width=job.width, height=job.height, reply_markup=markup)
+                extracted = extract_file_id(sent)
+                if extracted is not None:
+                    kind, file_id = extracted
+                    await asyncio.to_thread(cache.put, selected["url"], mode, kind, file_id)
             try:
                 await status.delete()
+                ui.forget(status)
             except TelegramBadRequest:
                 pass
-    except (EngineError, RuntimeError) as exc:
+    except EngineError as exc:
+        await _error(status, exc, menu_id)
+    except RuntimeError as exc:
+        await _error(status, EngineError(str(exc), code="MEDIA_PROCESSING_FAILED"), menu_id)
+    except Exception:
+        jobs.failed("MUSIC_DELIVERY_FAILED")
+        log.exception("music choice delivery failed")
         if status is not None:
-            await edit_status(status, f"❌ {html.escape(str(exc))}")
-    except Exception:  # noqa: BLE001
-        log.exception("music choice download failed for message %s", message.message_id)
-        if status is not None:
-            await edit_status(status, "❌ Tanlangan variantni yuklab bo‘lmadi. Boshqasini tanlang.")
-    finally:
-        _active_choices.discard(key)
+            await edit_status(status, "Yuklab bo‘lmadi.",
+                              reply_markup=None, progress=False)

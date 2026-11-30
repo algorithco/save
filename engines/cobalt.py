@@ -13,9 +13,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
+import aiofiles
 
 from bot.config import settings
 from engines.base import EngineError, MediaItem
+from core import limits
 
 log = logging.getLogger(__name__)
 
@@ -125,12 +127,20 @@ async def _download_one(
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)) as resp:
             if resp.status >= 400:
                 raise EngineError(f"Faylni yuklab bo‘lmadi ({resp.status}).")
+            maximum = settings.max_download_mb * 1024 * 1024
+            if resp.content_length and resp.content_length > maximum:
+                raise EngineError("Fayl yuklash limitidan katta.", code="DOWNLOAD_TOO_LARGE")
             name = _safe_filename(filename, fallback, resp.headers.get("Content-Type"))
             path = _unique_path(dest_dir, name)
             tmp = path.with_suffix(path.suffix + ".part")
-            with tmp.open("wb") as handle:
+            written = 0
+            async with aiofiles.open(tmp, "wb") as handle:
                 async for chunk in resp.content.iter_chunked(1024 * 1024):
-                    handle.write(chunk)
+                    written += len(chunk)
+                    if written > maximum:
+                        raise EngineError("Fayl yuklash limitidan katta.", code="DOWNLOAD_TOO_LARGE")
+                    limits.ensure_disk_space()
+                    await handle.write(chunk)
             tmp.replace(path)
     except aiohttp.ClientError as exc:
         if path is not None:

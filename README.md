@@ -22,7 +22,7 @@ track and choose from up to five recordings or its music video.
   buttons to find their soundtrack or send a separate Telegram video note
   using the first 60 seconds.
 - **Live progress**, cancellation button, `file_id` cache for instant repeat
-  links, and automatic compression/splitting under the upload cap.
+  links, and automatic compression under the upload cap.
 - **Local Bot API Server** support: uploads up to 2000 MB instead of 50 MB.
 - **Admin tools**: `/stats`, `/broadcast`, `/block`, `/unblock`, `/blocklist`,
   `/cleanup`.
@@ -111,7 +111,7 @@ docker compose up -d --build
 | `UPLOAD_TIMEOUT` | `120` (`1800` if `BOT_API_URL` set) | HTTP upload timeout in seconds |
 | `GLOBAL_CONCURRENCY` | `4` | parallel downloads across all users |
 | `USER_RATE_LIMIT` | `0.7` | seconds between expensive updates per user; `0` disables |
-| `PLAYLIST_LIMIT` | `5` | max items per `/playlist` request |
+| `PLAYLIST_LIMIT` | `50` | items per playlist request (1–50) |
 | `GALLERY_LIMIT` | `10` | max files per image/album post |
 | `CLEANUP_TTL_HOURS` | `6` | delete temp job dirs older than this |
 | `CACHE_TTL_DAYS` | `30` | delete cache rows older than this; `0` disables |
@@ -125,19 +125,71 @@ docker compose up -d --build
 | `USE_ARIA2C` | auto | use aria2c multi-connection downloads when available |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` |
 
-## Updating extractors
+## Jobs and reliability
 
-yt-dlp breaks when sites change. Update it without restarting the bot:
+All expensive actions share bounded admission and ownership-safe cancellation. Downloads,
+uploads, searches, recognition, and CPU conversions have independent limits. The defaults
+fit a 2-CPU server: two downloads, two uploads, two searches, and one ffmpeg conversion.
+`GLOBAL_CONCURRENCY` remains an upper bound on the download pool.
+The chat shows one short waiting indicator and the result. Queue positions, technical
+stages, and extractor diagnostics stay in server logs. Repeated buttons reuse the same
+status message rather than sending a new error each time.
+
+Playlist-only links offer a download button; normal watch links with a playlist parameter
+still download one video. YouTube mixes can offer their validated seed track. Playlist
+items are sent as they finish, with a summary for partial failures.
+
+Recognition accepts audio files as well as voice messages and videos, checks up to three
+short windows within a 25-second budget, and caches matches across chats. A provider
+failure is distinguished from a genuine no-match. Song choices label recording versions,
+avoid compilations by default, and offer an explicit alternate-source search.
+When media is already available in the Local Bot API's shared storage, recognition and
+round-video actions read it in place instead of copying the entire original. Derived
+files are written into the job's temporary directory and cleaned up there.
+
+`data/jobs.db` records terminal job outcomes and marks old pending work interrupted on
+restart. Logs include job IDs, stages, queue waits, timings, and error codes. `/stats`
+shows pool capacity, job outcomes, polling health, and provider cooldowns. Check the
+credential-free polling heartbeat with:
+
+```bash
+.venv/bin/python scripts/healthcheck.py
+```
+
+Additional settings: `DOWNLOAD_CONCURRENCY=2`, `PROCESSING_CONCURRENCY=1`,
+`SEARCH_CONCURRENCY=2`, `MAX_PENDING_JOBS=20`, `QUEUE_WAIT_SECONDS=180`,
+`RECOGNITION_TIMEOUT=25`, and `MAX_DOWNLOAD_MB=2500`. Temporary merges may use up to
+twice the source-size budget; disk-space checks continue during processing.
+
+The Local Bot API and its shared storage remain necessary for large Telegram files.
+YouTube may challenge the server even with a JS runtime and cookie file installed;
+the bot reports that condition and cools down repeated attempts instead of retrying
+unrelated extractors. A working authorized session must be verified on the actual server.
+
+## Releases and extractor updates
+
+The tested dependencies are pinned in `requirements.lock.txt`. Build a source bundle
+with a version and content hashes using:
+
+```bash
+.venv/bin/python scripts/package_release.py
+```
+
+The output under `data/releases` includes an explicit file allowlist and `RELEASE.json`.
+It excludes tokens, cookies, SSH keys, virtual environments, and runtime data. Test the
+bundle with an isolated data directory before deployment. Keep persistent data and `.env`
+outside release directories, retain the previous release, and verify the polling heartbeat
+after switching releases. On systemd, `RestartPreventExitStatus=78` prevents restart loops
+when Telegram rejects bot authorization.
+
+To prepare an extractor update without changing the running environment:
 
 ```bash
 ./scripts/update_ytdlp.sh
 ```
 
-A nightly cron entry is recommended:
-
-```cron
-0 4 * * * /path/to/savebot/scripts/update_ytdlp.sh >> /path/to/savebot/data/update.log 2>&1
-```
+This creates a candidate dependency lock after running the unit tests in an isolated
+environment. Validate live source access separately, then rebuild and deploy a new release.
 
 ## Project layout
 

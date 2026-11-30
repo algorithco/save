@@ -15,12 +15,13 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import SimpleFilesPathWrapper, TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
+from aiogram.exceptions import TelegramUnauthorizedError
 
 from bot.config import settings
 from bot.handlers import admin, download, recognize, start
 from bot.middlewares.auth import AuthMiddleware
 from bot.middlewares.throttle import ThrottleMiddleware
-from core import maintenance
+from core import maintenance, jobs, cache, health
 from uploader import close_shared_session
 
 log = logging.getLogger("savebot")
@@ -29,7 +30,7 @@ log = logging.getLogger("savebot")
 def _prepare_environment() -> None:
     # yt-dlp needs to find deno / aria2c; they live in our bundled bin/.
     if settings.bin_dir.exists():
-        os.environ["PATH"] = f"{settings.bin_dir}:{os.environ.get('PATH', '')}"
+        os.environ["PATH"] = f"{settings.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.bot_api_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -49,6 +50,7 @@ def _create_bot() -> Bot:
     else:
         session = AiohttpSession(timeout=float(settings.upload_timeout))
 
+    session.middleware(health.PollingHealth())
     return Bot(
         token=settings.bot_token,
         session=session,
@@ -77,6 +79,7 @@ async def main() -> None:
 
     bot = _create_bot()
     maintenance_task: asyncio.Task[None] | None = None
+    health_task: asyncio.Task[None] | None = None
     stop_event = asyncio.Event()
     try:
         dp = Dispatcher()
@@ -90,7 +93,13 @@ async def main() -> None:
         dp.include_router(recognize.router)
         dp.include_router(download.router)
 
-        me = await bot.get_me()
+        try:
+            me = await bot.get_me()
+        except TelegramUnauthorizedError as exc:
+            log.critical("startup failed: invalid Telegram authorization")
+            raise SystemExit(78) from exc
+        cache.set_bot_scope(me.id)
+        await jobs.initialize()
         bot_username = me.username or ""
         recognize.setup(settings.global_concurrency, bot_username=bot_username)
         download.setup(settings.global_concurrency, bot_username=bot_username)
@@ -105,6 +114,7 @@ async def main() -> None:
         )
 
         maintenance_task = asyncio.create_task(maintenance.run_periodically(stop_event))
+        health_task = asyncio.create_task(health.watch(dp, stop_event))
 
         api_mode = (
             f"local ({settings.bot_api_url}, local_files={settings.bot_api_local})"
@@ -122,13 +132,19 @@ async def main() -> None:
         )
 
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        if health.state.auth_failed:
+            raise SystemExit(78)
     finally:
         stop_event.set()
+        if health_task is not None:
+            health_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await health_task
         if maintenance_task is not None:
             maintenance_task.cancel()
             with suppress(asyncio.CancelledError):
                 await maintenance_task
-        download.cancel_all()
+        await jobs.manager().close()
         await close_shared_session()
         await bot.session.close()
 

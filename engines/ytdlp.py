@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from bot.config import settings
 from bot.prefs import Mode
 from engines.base import EngineError
+from core import jobs, limits, processes, providers
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +107,9 @@ class DownloadError(EngineError):
 class YouTubeAuthenticationRequired(DownloadError):
     """YouTube is asking the bot server to sign in."""
 
+    code = "SOURCE_AUTH_REQUIRED"
+    priority = 100
+
 
 @dataclass
 class Job:
@@ -128,7 +132,7 @@ def _env() -> dict[str, str]:
     env = os.environ.copy()
     # Let yt-dlp find deno / aria2c from our bundled bin directory.
     if settings.bin_dir.exists():
-        env["PATH"] = f"{settings.bin_dir}:{os.environ.get('PATH', '')}"
+        env["PATH"] = f"{settings.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
     return env
 
 
@@ -155,6 +159,9 @@ def _base_cmd(
     match_filter: str = "",
 ) -> list[str]:
     cmd = [*YTDLP, "--no-warnings", "--socket-timeout", "15"]
+    host = urlsplit(source).hostname or ""
+    if settings.ytdlp_youtube_proxy and (source == "ytsearch" or host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com")):
+        cmd += ["--proxy", settings.ytdlp_youtube_proxy]
     if not playlist:
         cmd += ["--no-playlist"]
     if Path(settings.ffmpeg).exists() or "/" in settings.ffmpeg:
@@ -220,7 +227,18 @@ def _human_error(stderr: str) -> str:
 
 def _download_error(stderr: str) -> DownloadError:
     if re.search(r"sign in to confirm (?:you[’']re|you are) not a bot", stderr, re.IGNORECASE):
-        return YouTubeAuthenticationRequired("YouTube serverdan akkauntga kirishni talab qilmoqda.")
+        return YouTubeAuthenticationRequired("YouTube hozir yuklashga ruxsat bermayapti. Boshqa manbani tanlang yoki keyinroq urinib ko‘ring.")
+    lowered = stderr.lower()
+    for hints, code, priority, text in (
+        (("429", "too many requests"), "SOURCE_RATE_LIMITED", 100, "Manba hozir juda ko‘p so‘rov qabul qilmoqda. Birozdan so‘ng qayta urinib ko‘ring."),
+        (("403", "forbidden"), "SOURCE_ACCESS_DENIED", 90, "Manba bu havolani yuklashga ruxsat bermadi. Boshqa havola yoki manbani tanlang."),
+        (("requested format is not available", "no video formats"), "NO_PLAYABLE_FORMAT", 80, "Bu manbada hozir yuklanadigan audio yoki video topilmadi. Boshqa variantni tanlang."),
+        (("private", "sign in", "log in"), "SOURCE_AUTH_REQUIRED", 100, "Bu kontentga kirish cheklangan. Ochiq havola yoki boshqa variantni tanlang."),
+        (("unavailable", "removed", "deleted"), "SOURCE_UNAVAILABLE", 80, "Bu kontent mavjud emas yoki o‘chirilgan. Boshqa havolani tanlang."),
+        (("unsupported url", "no suitable"), "SOURCE_UNSUPPORTED", 5, "Bu havola qo‘llab-quvvatlanmaydi."),
+    ):
+        if any(hint in lowered for hint in hints):
+            return DownloadError(text, code=code, priority=priority)
     return DownloadError(_human_error(stderr))
 
 
@@ -312,24 +330,18 @@ def _parse_item_line(line: str, fallback_url: str) -> tuple[int, Path, Job] | No
 
 
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        return
-    await proc.wait()
+    await processes.terminate(proc)
 
 
 @contextmanager
 def _request_cookie_copy(cmd: list[str]) -> Iterator[list[str]]:
     """Give yt-dlp a private copy because it writes back to the cookie file."""
     source = settings.ytdlp_youtube_cookies
-    if source is None or "--cookies" not in cmd:
+    if "--cookies" not in cmd:
         yield cmd
         return
     cookie_index = cmd.index("--cookies") + 1
-    if cmd[cookie_index] != str(source):
-        yield cmd
-        return
+    source = Path(cmd[cookie_index])
     with TemporaryDirectory(prefix="savebot-youtube-") as directory:
         request_cookie = Path(directory) / "cookies.txt"
         copyfile(source, request_cookie)
@@ -345,12 +357,7 @@ async def _run_ytdlp(
 ) -> tuple[int, str]:
     """Run yt-dlp, streaming stdout lines to `on_line`; always cleans up."""
     with _request_cookie_copy(cmd) as cmd:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_env(),
-        )
+        proc = await processes.spawn(cmd, env=_env())
         assert proc.stdout is not None
         assert proc.stderr is not None
 
@@ -365,27 +372,46 @@ async def _run_ytdlp(
 
         reader = asyncio.create_task(_read_stdout())
         stderr_task = asyncio.create_task(proc.stderr.read())
+        async def watch_disk():
+            if "-o" not in cmd:
+                return
+            directory = Path(cmd[cmd.index("-o") + 1]).parent
+            while proc.returncode is None:
+                await asyncio.sleep(1)
+                if directory.exists():
+                    await asyncio.to_thread(limits.check_job_size, directory)
+        disk_task = asyncio.create_task(watch_disk())
+        work = asyncio.gather(reader, stderr_task)
+        async def finish():
+            done, _ = await asyncio.wait((work, disk_task), return_when=asyncio.FIRST_COMPLETED)
+            if disk_task in done:
+                await disk_task
+            return await work
         try:
-            _, stderr = await asyncio.wait_for(
-                asyncio.gather(reader, stderr_task),
-                timeout=DOWNLOAD_TIMEOUT,
-            )
+            _, stderr = await asyncio.wait_for(finish(), timeout=DOWNLOAD_TIMEOUT)
             await proc.wait()
         except asyncio.TimeoutError as exc:
             reader.cancel()
             stderr_task.cancel()
+            disk_task.cancel()
             await _terminate(proc)
             raise DownloadError("Yuklash vaqti tugadi. Qisqaroq video yuborib ko‘ring.") from exc
         except asyncio.CancelledError:
             reader.cancel()
             stderr_task.cancel()
+            disk_task.cancel()
             await _terminate(proc)
             raise
         except Exception:
             reader.cancel()
             stderr_task.cancel()
+            disk_task.cancel()
             await _terminate(proc)
             raise
+        finally:
+            disk_task.cancel()
+            await asyncio.gather(reader, stderr_task, disk_task, return_exceptions=True)
+            await asyncio.gather(work, return_exceptions=True)
 
     return proc.returncode or 0, stderr.decode(errors="replace")
 
@@ -406,6 +432,7 @@ def _download_cmd(
         "--no-quiet",
         "--newline",
         "--no-mtime",
+        "--max-filesize", str(settings.max_download_mb * 1024 * 1024),
     ]
     if mode == "audio":
         cmd += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
@@ -438,22 +465,12 @@ async def fetch_info(url: str) -> Job:
     """Probe a URL and return its metadata without downloading anything."""
     cmd = [*_base_cmd(source=url), "-4", "-J", url]
     with _request_cookie_copy(cmd) as cmd:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_env(),
-        )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT)
+            code, stdout, stderr = await processes.run(cmd, timeout=PROBE_TIMEOUT, env=_env())
         except asyncio.TimeoutError as exc:
-            await _terminate(proc)
             raise DownloadError("Havolani tekshirish cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
-        except asyncio.CancelledError:
-            await _terminate(proc)
-            raise
 
-    if proc.returncode != 0:
+    if code != 0:
         raise _download_error(stderr.decode(errors="replace"))
 
     try:
@@ -492,6 +509,7 @@ async def _download_once(
     *,
     playlist: bool,
     use_aria2c: bool = True,
+    on_item: Callable[[Path, Job], Awaitable[None]] | None = None,
 ) -> tuple[list[tuple[Path, Job]], str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     cmd = _download_cmd(url, dest_dir, mode, playlist=playlist, use_aria2c=use_aria2c)
@@ -503,6 +521,8 @@ async def _download_once(
             parsed_item = _parse_item_line(line, url)
             if parsed_item is not None:
                 items.append(parsed_item)
+                if on_item is not None and parsed_item[1].is_file():
+                    await on_item(parsed_item[1], parsed_item[2])
                 return
         else:
             if not metas:
@@ -561,6 +581,9 @@ async def download(
     on_progress: ProgressCb | None = None,
 ) -> tuple[Path, Job]:
     """Extract metadata and download `url` in a single yt-dlp pass."""
+    await check_youtube_route(url)
+    provider = provider_key(url)
+    providers.check(provider)
     try:
         items, _ = await _download_once(
             url, dest_dir, mode, on_meta, on_progress, playlist=False,
@@ -572,8 +595,34 @@ async def download(
                 url, dest_dir, mode, on_meta, on_progress, playlist=False, use_aria2c=False,
             )
         else:
+            if isinstance(exc, YouTubeAuthenticationRequired) or exc.code == "SOURCE_RATE_LIMITED":
+                providers.record(provider, exc)
             raise
+    providers.healthy(provider)
     return items[0]
+
+
+def provider_key(url: str) -> str:
+    host = urlsplit(url).hostname or ""
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return "youtube:download"
+    return host
+
+
+async def check_youtube_route(source: str) -> None:
+    proxy = settings.ytdlp_youtube_proxy
+    if not proxy or not (source == "ytsearch" or provider_key(source) == "youtube:download"):
+        return
+    parsed = urlsplit(proxy)
+    try:
+        if parsed.scheme not in {"socks5", "socks5h", "http", "https"} or not parsed.hostname:
+            raise ValueError("invalid route")
+        port = parsed.port or (443 if parsed.scheme == "https" else 1080 if parsed.scheme.startswith("socks") else 80)
+        _, writer = await asyncio.wait_for(asyncio.open_connection(parsed.hostname, port), timeout=1)
+        writer.close()
+        await writer.wait_closed()
+    except (OSError, ValueError, asyncio.TimeoutError) as exc:
+        raise DownloadError("YouTube chiqish yo‘li ulanmagan.", code="SOURCE_ROUTE_UNAVAILABLE") from exc
 
 
 def _search_cmd(
@@ -624,6 +673,7 @@ class SearchResult:
 
 async def search(query: str, limit: int = 12, prefix: str = "ytsearch") -> list[SearchResult]:
     """List search metadata without downloading the audio or video."""
+    await check_youtube_route(prefix)
     limit = max(1, min(25, limit))
     results: list[SearchResult] = []
     seen: set[str] = set()
@@ -661,7 +711,8 @@ async def search(query: str, limit: int = 12, prefix: str = "ytsearch") -> list[
         "--playlist-end", str(limit), f"{prefix}{limit}:{query}",
     ]
     try:
-        returncode, stderr = await asyncio.wait_for(_run_ytdlp(cmd, on_line), timeout=15)
+        async with jobs.manager().searches:
+            returncode, stderr = await asyncio.wait_for(_run_ytdlp(cmd, on_line), timeout=10)
     except asyncio.TimeoutError as exc:
         raise DownloadError("Musiqa qidiruvi cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
     if returncode and not results:
@@ -706,18 +757,25 @@ async def download_playlist(
     dest_dir: Path,
     mode: Mode = "auto",
     on_progress: ProgressCb | None = None,
+    on_item: Callable[[Path, Job], Awaitable[None]] | None = None,
 ) -> list[tuple[Path, Job]]:
     """Download up to `PLAYLIST_LIMIT` items from a playlist URL."""
+    await check_youtube_route(url)
+    provider = provider_key(url) + ":playlist"
+    providers.check(provider)
     try:
         items, _ = await _download_once(
-            url, dest_dir, mode, None, on_progress, playlist=True,
+            url, dest_dir, mode, None, on_progress, playlist=True, on_item=on_item,
         )
     except DownloadError as exc:
         if settings.use_aria2c and "aria2" in str(exc).lower():
             log.warning("aria2c playlist download failed; retrying without it")
             items, _ = await _download_once(
-                url, dest_dir, mode, None, on_progress, playlist=True, use_aria2c=False,
+                url, dest_dir, mode, None, on_progress, playlist=True, use_aria2c=False, on_item=on_item,
             )
         else:
+            if isinstance(exc, YouTubeAuthenticationRequired) or exc.code == "SOURCE_RATE_LIMITED":
+                providers.record(provider, exc)
             raise
+    providers.healthy(provider)
     return items

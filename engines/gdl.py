@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bot.config import settings
 from engines.base import EngineError, MediaItem
+from core import processes, limits
 
 log = logging.getLogger(__name__)
 
@@ -79,19 +80,11 @@ async def download(url: str, dest_dir: Path, limit: int | None = None) -> list[M
     dest_dir.mkdir(parents=True, exist_ok=True)
     cmd = build_command(url, dest_dir, limit)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=DOWNLOAD_TIMEOUT)
+        _, stdout, stderr = await processes.run(cmd, timeout=DOWNLOAD_TIMEOUT,
+            monitor=lambda: asyncio.to_thread(limits.check_job_size, dest_dir))
     except asyncio.TimeoutError as exc:
-        await _terminate(proc)
         raise EngineError("Galereya yuklash vaqti tugadi.") from exc
-    except asyncio.CancelledError:
-        await _terminate(proc)
-        raise
 
     files = _collect_files(dest_dir, limit)
     if not files:
@@ -119,8 +112,4 @@ async def download(url: str, dest_dir: Path, limit: int | None = None) -> list[M
 
 
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        return
-    await proc.wait()
+    await processes.terminate(proc)

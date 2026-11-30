@@ -14,7 +14,7 @@ from aiogram.types import Message
 
 from bot.config import settings
 from bot.handlers import download, recognize
-from core import cache, limits, users
+from core import cache, limits, users, jobs, health
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -55,17 +55,20 @@ async def cmd_stats(message: Message) -> None:
         await _deny(message)
         return
 
-    cache_stats = cache.stats()
-    user_stats = users.stats()
+    cache_stats, user_stats = await asyncio.gather(asyncio.to_thread(cache.stats), asyncio.to_thread(users.stats))
     free = limits.disk_free_bytes()
     semaphore = download.get_semaphore()
     queue_free = getattr(semaphore, "_value", "?")
+    mgr = jobs.manager()
+    health_state = health.snapshot()
+    outcomes = ", ".join(f"{kind}/{outcome}: {count}" for (kind, outcome), count in sorted(mgr.outcomes.items())) or "—"
 
     text = (
         "<b>📊 SaveBot statistikasi</b>\n\n"
         f"⏱ Uptime: <b>{_uptime()}</b>\n"
         f"⬇️ Faol yuklashlar: <b>{download.active_count()}</b> "
-        f"(navbat bo‘sh: {queue_free}/{settings.global_concurrency})\n"
+        f"(yuklash joylari: {queue_free}/{min(settings.global_concurrency, settings.download_concurrency)})\n"
+        f"⏳ Navbat: <b>{health_state['queued_jobs']}</b> · CPU joylari: <b>{mgr.processing._value}/{settings.processing_concurrency}</b>\n"
         f"🎵 Faol Shazam: <b>{recognize.active_count()}</b>\n\n"
         f"👥 Foydalanuvchilar: <b>{user_stats['users']}</b> "
         f"(bloklangan: {user_stats['blocked']})\n"
@@ -75,7 +78,10 @@ async def cmd_stats(message: Message) -> None:
         f"🐍 Python {sys.version.split()[0]} · aiogram {_version('aiogram')}\n"
         f"🎬 yt-dlp {_version('yt-dlp')} · gallery-dl {_version('gallery-dl')}\n"
         f"🌐 API: {'local' if settings.is_local_api else 'cloud'} · "
-        f"limit {settings.max_upload_mb} MB"
+        f"limit {settings.max_upload_mb} MB\n"
+        f"💓 Polling: <b>{'OK' if health_state['ok'] else 'tekshirilmoqda'}</b> · oxirgi javob {health_state['last_poll_age_seconds']}s\n"
+        f"🧾 Jarayonlar: {outcomes[:1200]}\n"
+        f"Manba holati: {str(health_state['provider_cooldowns'])[:400]}"
     )
     await message.answer(text)
 

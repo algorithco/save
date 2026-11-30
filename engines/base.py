@@ -9,6 +9,16 @@ from pathlib import Path
 class EngineError(Exception):
     """A user-facing download error raised by an engine."""
 
+    code = "DOWNLOAD_FAILED"
+    priority = 20
+
+    def __init__(self, message: str, *, code: str | None = None, priority: int | None = None):
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if priority is not None:
+            self.priority = priority
+
 
 @dataclass
 class MediaItem:
