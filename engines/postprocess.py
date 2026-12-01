@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -18,6 +19,10 @@ from core import jobs, limits, processes
 
 log = logging.getLogger(__name__)
 
+ENCODE_BUDGET = 1200
+PROBE_TIMEOUT = 30
+MIN_VIDEO_TOTAL_KBPS = 48
+_RESOLUTION_LADDER = ((3500, None), (2200, 1080), (1100, 720), (550, 480), (280, 360), (0, 240))
 ENCODE_TIMEOUT = 900  # 15 minutes for a very long video
 REMUX_TIMEOUT = 120
 MAX_ATTEMPTS = 4
@@ -80,10 +85,12 @@ async def _run(cmd: list[str], timeout: int = ENCODE_TIMEOUT) -> str:
         async with jobs.manager().processing:
             # One encoder on a 2-CPU server; cap codec/filter threads as well.
             command = [*cmd[:1], "-threads", "2", "-filter_threads", "1", *cmd[1:-1], "-threads", "2", cmd[-1]]
-            code, _, stderr = await processes.run(command, timeout=timeout,
-                monitor=lambda: asyncio.to_thread(limits.check_job_size, Path(cmd[-1]).parent))
+            monitor = None if cmd[-1] in {"-", "pipe:1", "/dev/null"} else lambda: asyncio.to_thread(limits.check_job_size, Path(cmd[-1]).parent)
+            code, _, stderr = await processes.run(command, timeout=timeout, monitor=monitor)
     except asyncio.TimeoutError as exc:
         raise RuntimeError("Tayyorlash vaqti tugadi. Qisqaroq video tanlang.") from exc
+    except OSError as exc:
+        raise RuntimeError("Server faylni qayta ishlay olmadi.") from exc
     if code != 0:
         log.warning("ffmpeg failed: %.300s", stderr.decode(errors="replace"))
         raise RuntimeError("Videoni tayyorlab bo‘lmadi. Boshqa format yoki qisqaroq video tanlang.")
@@ -114,8 +121,9 @@ async def remux_to_mp4(src: Path) -> Path:
         dst = src.with_name(f"{src.stem}.remux.mp4")
 
     cmd = [
-        settings.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        settings.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-i", str(src),
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
         "-c", "copy",
         "-movflags", "+faststart",
         str(dst),
@@ -139,20 +147,19 @@ def _video_encode_cmd(src: Path, dst: Path, target_bytes: int, duration: float, 
     video_kbps = max(16, int(total_kbps - audio_kbps))
     video_kbps = min(video_kbps, 6000)  # quality ceiling - no point going higher
 
-    # Retries also shrink the frame, not just the bitrate: dropping to ~70%
-    # pixels looks far better than the same 70% bitrate at full resolution,
-    # and fewer pixels encode faster. Attempt 1 keeps the source resolution.
     filters: list[str] = []
-    if scale < 1.0:
-        width = f"trunc(iw*{scale:.3f}/2)*2"
-        height = f"trunc(ih*{scale:.3f}/2)*2"
-        filters = ["-vf", f"scale={width}:{height}"]
+    cap = _short_side_cap(video_kbps)
+    if cap is not None:
+        filters.append(_scale_filter(cap))
+    filters.append("format=yuv420p")  # plays everywhere, incl. 10-bit sources
 
     return [
-        settings.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        settings.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-i", str(src),
-        *filters,
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-vf", ",".join(filters),
         "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{video_kbps}k",
+        "-maxrate", f"{int(video_kbps * 1.25)}k", "-bufsize", f"{video_kbps * 2}k",
         "-c:a", "aac", "-b:a", f"{audio_kbps}k",
         "-movflags", "+faststart",
         str(dst),
@@ -177,22 +184,35 @@ async def _compress_loop(
     target_bytes: int,
     duration: float | None,
     build_cmd: Callable[[Path, Path, int, float, float], list[str]],
+    *,
+    min_total_kbps: float = 0,
 ) -> Path:
     if not duration or duration <= 1:
         duration = await probe_duration(src)
 
     if not duration or duration <= 1:
-        raise RuntimeError("Could not read the media's duration, so it can't be resized.")
+        raise RuntimeError("Davomiylikni aniqlab bo‘lmadi, shuning uchun hajmini kamaytirib bo‘lmaydi.")
 
+    total_kbps = target_bytes * 0.96 * 8 / duration / 1000
+    if total_kbps < min_total_kbps:
+        raise RuntimeError(
+            "Fayl juda uzun: uni Telegram hajm chegarasiga sifatli sig‘dirib bo‘lmaydi."
+        )
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ENCODE_BUDGET
     scale = 1.0
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        remaining = deadline - loop.time()
+        if remaining < 30:
+            break
         cmd = build_cmd(src, dst, target_bytes, duration, scale)
         log.info("compress attempt %d/%d (scale=%.2f) -> %s",
                  attempt, MAX_ATTEMPTS, scale, dst.name)
-        await _run(cmd, timeout=ENCODE_TIMEOUT)
+        await _run(cmd, timeout=int(min(ENCODE_TIMEOUT, remaining)))
 
         if not dst.exists() or dst.stat().st_size == 0:
-            raise RuntimeError("Compressing produced no output.")
+            raise RuntimeError("Siqish natija bermadi.")
 
         size = dst.stat().st_size
         if size <= target_bytes:
@@ -203,15 +223,17 @@ async def _compress_loop(
 
     dst.unlink(missing_ok=True)
     raise RuntimeError(
-        "Could not squeeze the file under Telegram's size limit. "
-        "Try a shorter media file or a lower quality."
+        "Faylni Telegram hajm chegarasiga sig‘dirib bo‘lmadi. "
+        "Qisqaroq media yoki pastroq sifatni sinab ko‘ring."
     )
 
 
 async def compress_to_limit(src: Path, target_bytes: int, duration: float | None = None) -> Path:
     """Re-encode video `src` so it is guaranteed to fit inside `target_bytes`."""
     dst = src.with_name(f"{src.stem}.fit.mp4")
-    return await _compress_loop(src, dst, target_bytes, duration, _video_encode_cmd)
+    return await _compress_loop(
+        src, dst, target_bytes, duration, _video_encode_cmd, min_total_kbps=MIN_VIDEO_TOTAL_KBPS,
+    )
 
 
 async def compress_audio_to_limit(src: Path, target_bytes: int, duration: float | None = None) -> Path:
@@ -268,3 +290,52 @@ async def convert_to_circle(
         dst.unlink(missing_ok=True)
         return None
     return dst
+
+
+def _short_side_cap(video_kbps: int) -> int | None:
+    for floor, cap in _RESOLUTION_LADDER:
+        if video_kbps >= floor:
+            return cap
+    return 240  # pragma: no cover - the ladder ends with floor 0
+
+
+def _scale_filter(cap: int) -> str:
+    """Limit the *short* side to ``cap`` px (never upscale), keeping aspect and even sizes."""
+    return (
+        f"scale='if(gt(iw,ih),-2,min(iw,{cap}))':'if(gt(iw,ih),min(ih,{cap}),-2)'"
+    )
+
+
+async def thumbnail_to_jpeg(data: bytes) -> bytes | None:
+    """Convert any image ffmpeg can read into a Telegram-valid JPEG thumbnail.
+
+    Returns ``None`` when ffmpeg is unavailable or the conversion fails - callers
+    then simply send the media without a thumbnail.
+    """
+    with tempfile.TemporaryDirectory(prefix="thumb_") as tmp:
+        src = Path(tmp) / "in.img"
+        dst = Path(tmp) / "out.jpg"
+        src.write_bytes(data)
+        for quality in ("5", "12", "24"):
+            cmd = [
+                settings.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-frames:v", "1",
+                "-vf", (
+                    f"scale='min({THUMB_MAX_SIDE},iw)':'min({THUMB_MAX_SIDE},ih)':"
+                    "force_original_aspect_ratio=decrease,format=yuvj420p"
+                ),
+                "-q:v", quality,
+                str(dst),
+            ]
+            try:
+                await _run(cmd, timeout=PROBE_TIMEOUT)
+            except RuntimeError:
+                return None
+            if dst.exists() and 0 < dst.stat().st_size <= THUMB_MAX_BYTES:
+                return dst.read_bytes()
+    return None
+
+
+THUMB_MAX_BYTES = 200_000
+THUMB_MAX_SIDE = 320

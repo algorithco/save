@@ -16,8 +16,9 @@ from core import jobs, processes
 
 log = logging.getLogger(__name__)
 
-SAMPLE_SECONDS = 12
-EXTRACT_TIMEOUT = 8
+SAMPLE_SECONDS = 15
+EXTRACT_TIMEOUT = 45
+LOOKUP_TIMEOUT = 30
 
 
 @dataclass(frozen=True)
@@ -40,7 +41,7 @@ async def extract_audio_sample(
 ) -> bool:
     """Extract a short mono 16kHz WAV snippet from `src` for Shazam fingerprinting."""
     cmd = [
-        settings.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        settings.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
     ]
     if start_sec > 0:
         cmd += ["-ss", f"{start_sec:.1f}"]
@@ -53,7 +54,7 @@ async def extract_audio_sample(
     try:
         async with jobs.manager().processing:
             code, _, stderr = await processes.run(cmd, timeout=EXTRACT_TIMEOUT)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, OSError):
         return False
 
     if code != 0:
@@ -91,9 +92,11 @@ def sample_offsets(duration: float | None) -> list[float]:
     """Distinct beginning, middle, and end windows, including 16–22 second clips."""
     if not duration or duration <= SAMPLE_SECONDS:
         return [0.0]
-    end = max(0.0, duration - SAMPLE_SECONDS)
+    # Keep distinct later windows even for a 16–22 second clip.
+    end = max(0.0, duration - min(12, SAMPLE_SECONDS))
     offsets = [0.0]
-    for offset in (end / 2, end):
+    # Include the same second window that works in save-fixed for longer clips.
+    for offset in ((min(20.0, duration / 3.0) if duration > 22 else end / 2), end):
         if offset - offsets[-1] >= 2:
             offsets.append(round(offset, 1))
     return offsets[:3]
@@ -119,13 +122,13 @@ async def _recognize_file(
             extracted += 1
             try:
                 async with jobs.manager().recognition:
-                    raw = await asyncio.wait_for(shazam.recognize(sample), timeout=6)
+                    raw = await asyncio.wait_for(shazam.recognize(sample), timeout=LOOKUP_TIMEOUT)
                 track = _parse_shazam_response(raw)
             except (asyncio.CancelledError, EngineError):
                 raise
-            except Exception:
+            except Exception as exc:
                 provider_errors += 1
-                log.warning("recognition provider attempt failed offset=%.1f", offset)
+                log.warning("recognition provider attempt failed offset=%.1f error_type=%s", offset, type(exc).__name__)
                 continue
             log.info("recognition attempt offset=%.1f outcome=%s", offset, "matched" if track else "no_match")
             if track is not None:

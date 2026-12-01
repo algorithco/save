@@ -140,9 +140,13 @@ still download one video. YouTube mixes can offer their validated seed track. Pl
 items are sent as they finish, with a summary for partial failures.
 
 Recognition accepts audio files as well as voice messages and videos, checks up to three
-short windows within a 25-second budget, and caches matches across chats. A provider
+15-second windows within a configurable 120-second budget, and caches matches across chats. Each
+Shazam lookup has up to 30 seconds. A provider
 failure is distinguished from a genuine no-match. Song choices label recording versions,
 avoid compilations by default, and offer an explicit alternate-source search.
+If song-choice search fails, the identified artist and title stay visible with a direct
+song-download button that can try YouTube and SoundCloud. A search failure never becomes
+a recognition no-match.
 When media is already available in the Local Bot API's shared storage, recognition and
 round-video actions read it in place instead of copying the entire original. Derived
 files are written into the job's temporary directory and cleaned up there.
@@ -158,8 +162,15 @@ credential-free polling heartbeat with:
 
 Additional settings: `DOWNLOAD_CONCURRENCY=2`, `PROCESSING_CONCURRENCY=1`,
 `SEARCH_CONCURRENCY=2`, `MAX_PENDING_JOBS=20`, `QUEUE_WAIT_SECONDS=180`,
-`RECOGNITION_TIMEOUT=25`, and `MAX_DOWNLOAD_MB=2500`. Temporary merges may use up to
+`RECOGNITION_TIMEOUT=120`, and `MAX_DOWNLOAD_MB=2500`. Temporary merges may use up to
 twice the source-size budget; disk-space checks continue during processing.
+
+Additional hardening settings: `ALLOWED_USER_IDS` restricts access while always allowing
+admins; `MAX_DURATION_MIN=240` rejects live and overlong downloads (`0` disables only the
+duration cap); `MAX_RECOGNIZE_MB=50` bounds recognition inputs; and `BLOCK_PRIVATE_URLS=true`
+rejects private-network targets. Thumbnail requests validate redirect targets and DNS at
+connection time, cap image bytes, and convert previews to small JPEGs. Extractor-internal
+redirects still require network-level egress controls for a complete private-network block.
 
 The Local Bot API and its shared storage remain necessary for large Telegram files.
 YouTube may challenge the server even with a JS runtime and cookie file installed;

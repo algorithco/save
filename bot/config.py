@@ -51,6 +51,11 @@ def _path(name: str, default: Path) -> Path:
     return path if path.is_absolute() else BASE_DIR / path
 
 
+def _id_set(name: str) -> frozenset[int]:
+    return frozenset(int(value) for value in os.getenv(name, "").replace(" ", ",").split(",")
+                     if value.strip().isdigit())
+
+
 def _tool(name: str) -> str:
     """Prefer a binary bundled in ./bin, otherwise fall back to PATH."""
     local = BASE_DIR / "bin" / name
@@ -105,9 +110,14 @@ class Settings:
     search_concurrency: int = 2
     max_pending_jobs: int = 20
     queue_wait_seconds: int = 180
-    recognition_timeout: int = 25
+    recognition_timeout: int = 120
     max_download_mb: int = 2500
     ytdlp_youtube_proxy: str = ""
+    allowed_user_ids: frozenset[int] = frozenset()
+    max_duration_min: int = 240
+    max_recognize_mb: int = 50
+    block_private_urls: bool = True
+    warnings: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -117,9 +127,11 @@ class Settings:
         default_timeout = 1800 if using_local_api else 120
 
         max_upload_mb = _int("MAX_UPLOAD_MB", default_upload_mb)
-        # If BOT_API_URL is configured and MAX_UPLOAD_MB wasn't explicitly lowered,
-        # keep the 2000 MB cap; clamp only non-positive values.
+        warnings = []
         if max_upload_mb <= 0:
+            max_upload_mb = default_upload_mb
+        elif max_upload_mb > default_upload_mb:
+            warnings.append(f"MAX_UPLOAD_MB={max_upload_mb} exceeds the Bot API limit; using {default_upload_mb}")
             max_upload_mb = default_upload_mb
 
         data_dir = _path("DATA_DIR", BASE_DIR / "data")
@@ -133,11 +145,8 @@ class Settings:
         return cls(
             base_dir=BASE_DIR,
             bot_token=os.getenv("BOT_TOKEN", "").strip(),
-            admin_ids=frozenset(
-                int(x)
-                for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",")
-                if x.strip().isdigit()
-            ),
+            admin_ids=_id_set("ADMIN_IDS"),
+            allowed_user_ids=_id_set("ALLOWED_USER_IDS"),
             bot_api_url=bot_api_url,
             bot_api_local=_bool("BOT_API_LOCAL", using_local_api),
             max_upload_mb=max_upload_mb,
@@ -169,9 +178,13 @@ class Settings:
             search_concurrency=max(1, _int("SEARCH_CONCURRENCY", 2)),
             max_pending_jobs=max(1, _int("MAX_PENDING_JOBS", 20)),
             queue_wait_seconds=max(5, _int("QUEUE_WAIT_SECONDS", 180)),
-            recognition_timeout=max(5, _int("RECOGNITION_TIMEOUT", 25)),
+            recognition_timeout=max(5, _int("RECOGNITION_TIMEOUT", 120)),
             max_download_mb=max(1, _int("MAX_DOWNLOAD_MB", 2500)),
             ytdlp_youtube_proxy=os.getenv("YTDLP_YOUTUBE_PROXY", "").strip(),
+            max_duration_min=max(0, _int("MAX_DURATION_MIN", 240)),
+            max_recognize_mb=max(1, _int("MAX_RECOGNIZE_MB", 50)),
+            block_private_urls=_bool("BLOCK_PRIVATE_URLS", True),
+            warnings=tuple(warnings),
         )
 
     @property
@@ -181,6 +194,18 @@ class Settings:
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def max_download_bytes(self) -> int:
+        return self.max_download_mb * 1024 * 1024
+
+    @property
+    def max_recognize_bytes(self) -> int:
+        return self.max_recognize_mb * 1024 * 1024
+
+    @property
+    def max_duration_seconds(self) -> int:
+        return self.max_duration_min * 60
 
 
 settings = Settings.from_env()

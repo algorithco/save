@@ -76,6 +76,8 @@ async def main() -> None:
         )
 
     _prepare_environment()
+    for warning in settings.warnings:
+        log.warning("config: %s", warning)
 
     bot = _create_bot()
     maintenance_task: asyncio.Task[None] | None = None

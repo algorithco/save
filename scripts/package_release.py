@@ -16,7 +16,7 @@ def build(destination: Path | None = None) -> Path:
              for p in (ROOT / folder).rglob("*") if p.is_file() and p.suffix in {".py", ".sh"}]
     paths += [ROOT / name for name in (
         "uploader.py", "requirements.txt", "requirements.lock.txt", "Dockerfile", "docker-compose.yml",
-        "README.md", ".env.example", ".dockerignore", "VERSION",
+        "README.md", ".env.example", ".dockerignore", "VERSION", "pyproject.toml",
     )]
     content = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in sorted(paths)}
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in content.items()}

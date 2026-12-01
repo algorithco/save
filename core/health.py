@@ -71,7 +71,7 @@ def snapshot() -> dict:
 async def watch(dispatcher, stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         data = snapshot()
-        def write():
+        def write(data=data):
             path = settings.data_dir / "health.json"
             temporary = path.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(data), encoding="utf-8")
