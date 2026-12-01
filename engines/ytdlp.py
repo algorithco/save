@@ -104,6 +104,11 @@ class DownloadError(EngineError):
     """User-facing download failure."""
 
 
+class DownloadLimitError(DownloadError):
+    code = "DOWNLOAD_TOO_LARGE"
+    priority = 110
+
+
 class YouTubeAuthenticationRequired(DownloadError):
     """YouTube is asking the bot server to sign in."""
 
@@ -159,6 +164,7 @@ def _base_cmd(
     match_filter: str = "",
 ) -> list[str]:
     cmd = [*YTDLP, "--no-warnings", "--socket-timeout", "15"]
+    match_filter = " & ".join(part for part in (_match_filter(), match_filter) if part)
     host = urlsplit(source).hostname or ""
     if settings.ytdlp_youtube_proxy and (source == "ytsearch" or host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com")):
         cmd += ["--proxy", settings.ytdlp_youtube_proxy]
@@ -194,6 +200,10 @@ def _base_cmd(
     return cmd
 
 
+def _match_filter() -> str:
+    return "!is_live" + (f" & duration<=?{settings.max_duration_seconds}" if settings.max_duration_seconds else "")
+
+
 def _human_error(stderr: str) -> str:
     """Turn yt-dlp's verbose stderr into something worth showing a user."""
     lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
@@ -226,6 +236,8 @@ def _human_error(stderr: str) -> str:
 
 
 def _download_error(stderr: str) -> DownloadError:
+    if "max-filesize" in stderr.lower() or "larger than max" in stderr.lower():
+        return DownloadLimitError("Fayl yuklash limitidan katta.")
     if re.search(r"sign in to confirm (?:you[’']re|you are) not a bot", stderr, re.IGNORECASE):
         return YouTubeAuthenticationRequired("YouTube hozir yuklashga ruxsat bermayapti. Boshqa manbani tanlang yoki keyinroq urinib ko‘ring.")
     lowered = stderr.lower()
@@ -355,65 +367,21 @@ async def _run_ytdlp(
     cmd: list[str],
     on_line: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[int, str]:
-    """Run yt-dlp, streaming stdout lines to `on_line`; always cleans up."""
-    with _request_cookie_copy(cmd) as cmd:
-        proc = await processes.spawn(cmd, env=_env())
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-
-        async def _read_stdout() -> None:
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                line = raw.decode(errors="replace").strip()
-                if on_line is not None:
-                    await on_line(line)
-
-        reader = asyncio.create_task(_read_stdout())
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        async def watch_disk():
-            if "-o" not in cmd:
-                return
-            directory = Path(cmd[cmd.index("-o") + 1]).parent
-            while proc.returncode is None:
-                await asyncio.sleep(1)
-                if directory.exists():
-                    await asyncio.to_thread(limits.check_job_size, directory)
-        disk_task = asyncio.create_task(watch_disk())
-        work = asyncio.gather(reader, stderr_task)
-        async def finish():
-            done, _ = await asyncio.wait((work, disk_task), return_when=asyncio.FIRST_COMPLETED)
-            if disk_task in done:
-                await disk_task
-            return await work
+    with _request_cookie_copy(cmd) as request_cmd:
+        async def monitor():
+            if "-o" in request_cmd:
+                directory = Path(request_cmd[request_cmd.index("-o") + 1]).parent
+                await asyncio.to_thread(limits.check_job_size, directory)
         try:
-            _, stderr = await asyncio.wait_for(finish(), timeout=DOWNLOAD_TIMEOUT)
-            await proc.wait()
+            code, _, stderr = await processes.run(request_cmd, timeout=DOWNLOAD_TIMEOUT, env=_env(),
+                on_line=on_line, monitor=monitor if "-o" in request_cmd else None)
         except asyncio.TimeoutError as exc:
-            reader.cancel()
-            stderr_task.cancel()
-            disk_task.cancel()
-            await _terminate(proc)
             raise DownloadError("Yuklash vaqti tugadi. Qisqaroq video yuborib ko‘ring.") from exc
-        except asyncio.CancelledError:
-            reader.cancel()
-            stderr_task.cancel()
-            disk_task.cancel()
-            await _terminate(proc)
+        except EngineError as exc:
+            if exc.code == "DOWNLOAD_TOO_LARGE":
+                raise DownloadLimitError(str(exc)) from exc
             raise
-        except Exception:
-            reader.cancel()
-            stderr_task.cancel()
-            disk_task.cancel()
-            await _terminate(proc)
-            raise
-        finally:
-            disk_task.cancel()
-            await asyncio.gather(reader, stderr_task, disk_task, return_exceptions=True)
-            await asyncio.gather(work, return_exceptions=True)
-
-    return proc.returncode or 0, stderr.decode(errors="replace")
+    return code, stderr.decode(errors="replace")
 
 
 def _download_cmd(
@@ -447,7 +415,7 @@ def _download_cmd(
         ]
     else:
         cmd += ["--print", _META_TEMPLATE]
-    cmd += ["-o", str(dest_dir / "%(id)s.%(ext)s"), url]
+    cmd += ["-o", str(dest_dir / "%(id)s.%(ext)s"), "--", url]
     return cmd
 
 
@@ -463,7 +431,7 @@ def _collect_files(dest_dir: Path) -> list[Path]:
 
 async def fetch_info(url: str) -> Job:
     """Probe a URL and return its metadata without downloading anything."""
-    cmd = [*_base_cmd(source=url), "-4", "-J", url]
+    cmd = [*_base_cmd(source=url), "-4", "-J", "--", url]
     with _request_cookie_copy(cmd) as cmd:
         try:
             code, stdout, stderr = await processes.run(cmd, timeout=PROBE_TIMEOUT, env=_env())
@@ -515,8 +483,12 @@ async def _download_once(
     cmd = _download_cmd(url, dest_dir, mode, playlist=playlist, use_aria2c=use_aria2c)
     metas: list[Job] = []
     items: list[tuple[int, Path, Job]] = []
+    filtered = False
 
     async def _on_line(line: str) -> None:
+        nonlocal filtered
+        if "does not pass filter" in line.lower():
+            filtered = True
         if playlist:
             parsed_item = _parse_item_line(line, url)
             if parsed_item is not None:
@@ -556,6 +528,8 @@ async def _download_once(
 
     files = _collect_files(dest_dir)
     if not files:
+        if filtered:
+            raise DownloadLimitError("Video juda uzun yoki jonli efir (limit: " + str(settings.max_duration_min) + " daqiqa).")
         raise DownloadError("Yuklash tugadi, lekin fayl topilmadi.")
 
     path = max(files, key=lambda p: p.stat().st_size)
@@ -650,6 +624,7 @@ def _search_cmd(
         "--playlist-end", str(limit),
         "--max-downloads", "1",
         "--ignore-errors",
+        "--max-filesize", str(settings.max_download_bytes),
     ]
     if mode == "audio":
         cmd += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
@@ -706,13 +681,14 @@ async def search(query: str, limit: int = 12, prefix: str = "ytsearch") -> list[
 
     cmd = [
         *_base_cmd(playlist=True, source=prefix, use_aria2c=False),
+        "-4",
         "--flat-playlist", "--skip-download", "--dump-json", "--ignore-errors",
         "--socket-timeout", "8", "--retries", "1", "--extractor-retries", "1",
         "--playlist-end", str(limit), f"{prefix}{limit}:{query}",
     ]
     try:
         async with jobs.manager().searches:
-            returncode, stderr = await asyncio.wait_for(_run_ytdlp(cmd, on_line), timeout=10)
+            returncode, stderr = await asyncio.wait_for(_run_ytdlp(cmd, on_line), timeout=20)
     except asyncio.TimeoutError as exc:
         raise DownloadError("Musiqa qidiruvi cho‘zilib ketdi. Qayta urinib ko‘ring.") from exc
     if returncode and not results:
@@ -728,6 +704,7 @@ async def search_and_download(
     prefix: str = "ytsearch",
 ) -> tuple[Path, Job]:
     """Download the first result of `query` that is actually playable."""
+    await check_youtube_route(prefix)
     dest_dir.mkdir(parents=True, exist_ok=True)
     items: list[tuple[int, Path, Job]] = []
 

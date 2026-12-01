@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sqlite3
 import time
 import unittest
 from dataclasses import replace
@@ -149,13 +148,13 @@ class YtdlpCommandTests(unittest.TestCase):
                 youtube_search = ytdlp._search_cmd("music", Path(tmp), "audio")
                 soundcloud = ytdlp._search_cmd("music", Path(tmp), "audio", prefix="scsearch")
         self.assertIn(str(cookie_file), youtube)
-        self.assertIn("availability~='^(public|unlisted)$'", youtube)
+        self.assertIn("availability~='^(public|unlisted)$'", youtube[youtube.index("--match-filter") + 1])
         self.assertNotIn("--cookies", lookalike)
-        self.assertNotIn("--match-filter", lookalike)
-        self.assertIn("availability~='^(public|unlisted)$' & !is_live", youtube_search)
+        self.assertNotIn("availability", lookalike[lookalike.index("--match-filter") + 1])
+        self.assertIn("availability~='^(public|unlisted)$'", youtube_search[youtube_search.index("--match-filter") + 1])
         self.assertEqual(youtube_search.count("--match-filter"), 1)
         self.assertNotIn("--cookies", soundcloud)
-        self.assertIn("!is_live", soundcloud)
+        self.assertIn("!is_live", soundcloud[soundcloud.index("--match-filter") + 1])
 
     def test_youtube_subprocess_cannot_overwrite_the_source_cookie_file(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -316,7 +315,6 @@ class GalleryTests(unittest.TestCase):
     def test_build_command_has_range_and_destination(self) -> None:
         with TemporaryDirectory() as tmp:
             cmd = gdl.build_command("https://pinterest.com/pin/1", Path(tmp), 7)
-        joined = " ".join(cmd)
         self.assertIn("--destination", cmd)
         self.assertIn("--range", cmd)
         self.assertIn("1-7", cmd)

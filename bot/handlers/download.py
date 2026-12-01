@@ -20,7 +20,7 @@ from aiogram.types import (
 from bot.config import settings
 from bot import ui
 from bot.keyboards.inline import cancel_keyboard, video_actions_keyboard
-from bot.keyboards.inline import playlist_keyboard, music_recovery_keyboard
+from bot.keyboards.inline import playlist_keyboard
 from bot.prefs import VideoQuality, get_mode
 from core import cache, limits, jobs, urls
 from engines import cobalt, gdl, postprocess, ytdlp
@@ -93,7 +93,7 @@ async def edit_status(
         text = "⏳"
     if ui.unchanged(message, text, reply_markup):
         return
-    for attempt in range(3):
+    for _attempt in range(3):
         try:
             await message.edit_text(text, reply_markup=reply_markup)
             ui.remember(message, text, reply_markup)
@@ -106,7 +106,6 @@ async def edit_status(
         except Exception:  # noqa: BLE001
             log.debug("status edit failed", exc_info=True)
             return
-    _ = attempt
 
 
 _edit = edit_status
@@ -335,6 +334,8 @@ async def _run(
                 else:
                     items = await _download_with_ytdlp(status, url, attempt_dir, mode, kb)
         except EngineError as exc:
+            if exc.code in {"DOWNLOAD_TOO_LARGE", "MEDIA_TOO_LARGE", "DISK_LOW"}:
+                raise
             if best_error is None or exc.priority > best_error.priority:
                 best_error = exc
             log.info("engine attempt failed engine=%s code=%s", engine.value, exc.code)
@@ -535,6 +536,7 @@ async def _deliver_items(
             if path.stat().st_size > settings.max_upload_bytes:
                 skipped += 1
                 continue
+            item.width = item.height = None
 
         if remuxed or (item.width is None or item.height is None):
             if ext in TELEGRAM_VIDEO_EXTS:
@@ -606,13 +608,14 @@ async def _send_item(bot: Bot, chat_id: int, item: MediaItem, caption: str) -> M
 
 async def fetch_video_for_action(
     bot: Bot, video: Video | Document, work_dir: Path, *, fallback_mode: Literal["audio", "fast"],
+    max_bytes: int | None = None,
 ) -> Path:
     path = work_dir / "input.mp4"
     try:
         from core.transfers import download_telegram, local_file
-        if local := await local_file(bot, video.file_id):
+        if local := await local_file(bot, video.file_id, max_bytes=max_bytes):
             return local
-        await download_telegram(bot, video.file_id, path, video.file_size)
+        await download_telegram(bot, video.file_id, path, video.file_size, max_bytes=max_bytes)
         if path.is_file() and path.stat().st_size > 0:
             return path
     except (FileNotFoundError, PermissionError, TelegramEntityTooLarge, TelegramBadRequest):
@@ -622,6 +625,8 @@ async def fetch_video_for_action(
     if not source_url:
         raise EngineError("Videoni o‘qib bo‘lmadi. Havolani qaytadan yuboring.")
     path, _ = await ytdlp.download(source_url, work_dir / "source", mode=fallback_mode)
+    if max_bytes and path.stat().st_size > max_bytes:
+        raise EngineError("Fayl juda katta.", code="MEDIA_TOO_LARGE")
     return path
 
 

@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from aiogram.types import Message
 from bot.handlers import download, recognize
 from bot import ui
-from bot.keyboards.inline import cancel_keyboard
 from core import cache, health, jobs, limits, processes, providers, transfers, urls
 from engines import gdl, music, shazam, ytdlp
 from engines.base import EngineError, MediaItem
@@ -226,7 +225,7 @@ class JobLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_is_bounded_and_acknowledgement_failure_releases_claim(self):
         mgr = jobs.Manager()
         with patch.object(jobs, "settings", replace(jobs.settings, max_pending_jobs=1)):
-            job = mgr.claim(1, 10, "test")
+            mgr.claim(1, 10, "test")
             with self.assertRaises(EngineError) as ctx:
                 mgr.claim(2, 10, "test")
             self.assertEqual(ctx.exception.code, "QUEUE_FULL")

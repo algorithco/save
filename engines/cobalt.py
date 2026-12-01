@@ -80,7 +80,7 @@ async def _request(session: aiohttp.ClientSession, url: str) -> dict:
             headers=_headers(),
             timeout=aiohttp.ClientTimeout(total=API_TIMEOUT),
         ) as resp:
-            text = await resp.text()
+            await resp.text()
             if resp.status >= 400:
                 raise EngineError(f"Cobalt API xatosi ({resp.status}).")
             try:

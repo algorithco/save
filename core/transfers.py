@@ -9,7 +9,7 @@ from core import jobs, limits
 from engines.base import EngineError
 
 
-async def local_file(bot, file_id: str) -> Path | None:
+async def local_file(bot, file_id: str, *, max_bytes: int | None = None) -> Path | None:
     """Read an existing Local Bot API file in place; callers must write outputs elsewhere."""
     if not settings.is_local_api or not settings.bot_api_local:
         return None
@@ -21,7 +21,7 @@ async def local_file(bot, file_id: str) -> Path | None:
         root = settings.bot_api_data_dir.resolve()
         if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size == 0:
             return None
-        if path.stat().st_size > settings.max_download_mb * 1024 * 1024:
+        if path.stat().st_size > (max_bytes or settings.max_download_bytes):
             raise EngineError("Fayl juda katta. Kichikroq nusxasini yuboring.", code="MEDIA_TOO_LARGE")
         jobs.stage("local_media")
         return path
@@ -29,8 +29,8 @@ async def local_file(bot, file_id: str) -> Path | None:
         return None
 
 
-async def download_telegram(bot, file_id: str, path: Path, known_size: int | None = None) -> None:
-    maximum = settings.max_download_mb * 1024 * 1024
+async def download_telegram(bot, file_id: str, path: Path, known_size: int | None = None, *, max_bytes: int | None = None) -> None:
+    maximum = max_bytes or settings.max_download_bytes
     if known_size and known_size > maximum:
         raise EngineError("Fayl juda katta. Kichikroq nusxasini yuboring.", code="MEDIA_TOO_LARGE")
     limits.ensure_disk_space((known_size or 0) + settings.min_free_disk_mb * 1024 * 1024)

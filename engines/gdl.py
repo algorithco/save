@@ -31,10 +31,11 @@ def build_command(url: str, dest_dir: Path, limit: int) -> list[str]:
         "--http-timeout", "20",
         "--destination", str(dest_dir),
         "--range", f"1-{max(1, limit)}",
+        "--filesize-max", str(settings.max_download_bytes),
     ]
     if settings.ytdlp_cookies and settings.ytdlp_cookies.exists():
         cmd += ["--cookies", str(settings.ytdlp_cookies)]
-    cmd.append(url)
+    cmd.extend(["--", url])
     return cmd
 
 

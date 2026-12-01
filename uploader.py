@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from urllib.parse import urljoin
 from typing import Awaitable, Callable, Iterable, Sequence
 
 import aiohttp
@@ -15,7 +16,6 @@ from aiogram.types import (
     Document,
     FSInputFile,
     InlineKeyboardMarkup,
-    InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
@@ -23,7 +23,8 @@ from aiogram.types import (
 )
 
 from bot.config import settings
-from core import jobs
+from core import jobs, netguard
+from engines import postprocess
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,9 @@ AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac", ".wma"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 TELEGRAM_VIDEO_EXTS = {".mp4", ".mov", ".m4v"}  # what Telegram renders inline
 
+THUMB_MAX_SIDE = 320
+THUMB_DOWNLOAD_MAX = 2 * 1024 * 1024
+THUMB_MAX_REDIRECTS = 3
 THUMB_MAX_BYTES = 200_000  # Telegram rejects thumbnails larger than this
 PHOTO_MAX_BYTES = 10 * 1024 * 1024  # Telegram sendPhoto limit is 10 MB
 MEDIA_GROUP_MAX = 10
@@ -53,7 +57,7 @@ def _thumbnail_session_for_reuse() -> aiohttp.ClientSession:
     if _thumbnail_session is None or _thumbnail_session.closed:
         _thumbnail_session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=4),
-            connector=aiohttp.TCPConnector(limit=16, ttl_dns_cache=300),
+            connector=aiohttp.TCPConnector(limit=16, resolver=netguard.SafeResolver(), use_dns_cache=False),
         )
     return _thumbnail_session
 
@@ -68,19 +72,23 @@ async def close_shared_session() -> None:
 
 
 async def fetch_thumbnail(url: str | None) -> BufferedInputFile | None:
-    """Download a preview image, returning None on any failure."""
+    """Download a preview image and return it as a Telegram-valid JPEG thumbnail.
+
+    Returns None on any failure - thumbnails are pure polish.  Images that are not
+    already a small JPEG (PNG/WebP/GIF, big or wide JPEGs) are converted with ffmpeg,
+    because Telegram rejects anything else and a rejected thumbnail would force the
+    whole file to be uploaded again.
+    """
     if not url:
         return None
     try:
-        async with _thumbnail_session_for_reuse().get(url) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.read()
-        if not data or len(data) > THUMB_MAX_BYTES:
+        data = await _download_image(url)
+        if not data or not data.startswith(_IMAGE_MAGIC):
             return None
-        if not data.startswith(_IMAGE_MAGIC):
+        jpeg = data if _is_valid_thumbnail(data) else await postprocess.thumbnail_to_jpeg(data)
+        if not jpeg:
             return None
-        return BufferedInputFile(data, filename="thumb.jpg")
+        return BufferedInputFile(jpeg, filename="thumb.jpg")
     except Exception:  # noqa: BLE001 - thumbnails are pure polish
         log.debug("thumbnail fetch failed", exc_info=True)
         return None
@@ -405,3 +413,66 @@ async def send_gallery(
         )
 
     return sent
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """Return ``(width, height)`` of a JPEG by scanning for its SOF marker."""
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    index, limit = 2, len(data)
+    while index + 9 < limit:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        marker = data[index + 1]
+        if marker == 0xFF:
+            index += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # markers without a length
+            index += 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # SOFn
+            height = int.from_bytes(data[index + 5:index + 7], "big")
+            width = int.from_bytes(data[index + 7:index + 9], "big")
+            return width, height
+        index += 2 + int.from_bytes(data[index + 2:index + 4], "big")
+    return None
+
+
+def _is_valid_thumbnail(data: bytes) -> bool:
+    """Telegram accepts only small JPEGs: < 200 kB and at most 320 px per side."""
+    if len(data) > THUMB_MAX_BYTES:
+        return False
+    size = _jpeg_size(data)
+    return size is not None and max(size) <= THUMB_MAX_SIDE
+
+
+async def _download_image(url: str) -> bytes | None:
+    """Fetch an image without ever touching a non-public address.
+
+    Every hop (including redirects) is validated, and the connector re-checks the
+    resolved addresses at connection time so DNS rebinding cannot help an attacker.
+    """
+    session = _thumbnail_session_for_reuse()
+    if not session.closed:
+        current = url
+        for _ in range(THUMB_MAX_REDIRECTS + 1):
+            await netguard.ensure_public_url(current)
+            async with session.get(current, allow_redirects=False) as resp:
+                if resp.status in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        return None
+                    current = urljoin(current, location)
+                    continue
+                if resp.status != 200:
+                    return None
+                if resp.content_length is not None and resp.content_length > THUMB_DOWNLOAD_MAX:
+                    return None
+                buffer = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buffer.extend(chunk)
+                    if len(buffer) > THUMB_DOWNLOAD_MAX:
+                        return None
+                return bytes(buffer)
+    return None

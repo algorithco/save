@@ -252,7 +252,7 @@ def get_music_catalog(track_key: str) -> dict | None:
 
 
 def get_recognition(source_key: str) -> dict | None:
-    key = hashlib.sha256(("recognition:v2:" + source_key).encode()).hexdigest()
+    key = hashlib.sha256(("recognition:v3:" + source_key).encode()).hexdigest()
     with closing(_connect()) as conn:
         row = conn.execute("SELECT payload FROM recognition_cache WHERE source_key=? AND expires_at>?",
                            (key, int(time.time()))).fetchone()
@@ -260,7 +260,7 @@ def get_recognition(source_key: str) -> dict | None:
 
 
 def save_recognition(source_key: str, track: dict | None) -> None:
-    key = hashlib.sha256(("recognition:v2:" + source_key).encode()).hexdigest()
+    key = hashlib.sha256(("recognition:v3:" + source_key).encode()).hexdigest()
     expires = int(time.time()) + (30 * 86400 if track else 60)
     with closing(_connect()) as conn, conn:
         conn.execute("INSERT INTO recognition_cache VALUES (?, ?, ?) ON CONFLICT(source_key) "

@@ -7,6 +7,7 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from bot.config import settings
@@ -24,12 +25,21 @@ class AuthMiddleware(BaseMiddleware):
     ) -> Any:
         user = getattr(event, "from_user", None)
         if user is not None:
-            if user.id not in settings.admin_ids and users.is_blocked(user.id):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("🚫 Siz bloklangansiz.", show_alert=True)
-                elif isinstance(event, Message):
-                    await event.answer("🚫 Siz bloklangansiz.")
-                return None
+            if user.id not in settings.admin_ids:
+                refusal = None
+                if settings.allowed_user_ids and user.id not in settings.allowed_user_ids:
+                    refusal = "🔒 Bu bot hozircha yopiq."
+                elif users.is_blocked(user.id):
+                    refusal = "🚫 Siz bloklangansiz."
+                if refusal:
+                    try:
+                        if isinstance(event, CallbackQuery):
+                            await event.answer(refusal, show_alert=True)
+                        elif isinstance(event, Message):
+                            await event.answer(refusal)
+                    except TelegramAPIError:
+                        log.debug("could not deliver access refusal")
+                    return None
             # The gate is in-memory, so a repeat update costs a dict lookup;
             # the (rare) write happens off the event loop.
             if users.claim_touch(user.id):
